@@ -258,6 +258,40 @@ static void test_unchanged_power(Fixture *f, const void *data)
     assert_complete(f, true);
 }
 
+static void test_disable_in_flight(Fixture *f, const void *data)
+{
+    const uint32_t enabled = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 6);
+    const uint8_t old_byte = 0xa5, new_byte = 0x5a;
+    uint32_t received;
+
+    write_reg(f, CR1, enabled);
+    qemu_chr_be_write(CHARDEV(f->capture), &old_byte, 1);
+    advance(FRAME_NS);
+    g_assert_cmpuint(f->uart.rx_fifo_len, ==, 1);
+    put_bytes(f, &old_byte, 1);
+    qemu_chr_be_write(CHARDEV(f->capture), &old_byte, 1);
+    g_assert_true(timer_pending(f->uart.tx_timer));
+    g_assert_true(timer_pending(f->uart.rx_timer));
+
+    write_reg(f, CR1, enabled & ~1u);
+    g_assert_cmpint(f->irq_level, ==, 0);
+    g_assert_cmpint(qemu_chr_be_can_write(CHARDEV(f->capture)), ==, 0);
+    put_bytes(f, &old_byte, 1);
+    qemu_chr_be_write(CHARDEV(f->capture), &old_byte, 1);
+    write_reg(f, CR1, enabled);
+    advance(4 * FRAME_NS);
+    g_assert_cmpuint(f->capture->length, ==, 0);
+    g_assert_cmpuint(f->uart.rx_fifo_len, ==, 0);
+
+    put_bytes(f, &new_byte, 1);
+    qemu_chr_be_write(CHARDEV(f->capture), &new_byte, 1);
+    advance(5 * FRAME_NS);
+    g_assert_cmpmem(f->capture->bytes, f->capture->length, &new_byte, 1);
+    received = f->uart.iomem.ops->read(f->uart.iomem.opaque, RDR, 4);
+    g_assert_cmpuint(received, ==, new_byte);
+    assert_complete(f, true);
+}
+
 static void test_power_cycle(Fixture *f, const void *data)
 {
     const uint8_t old_byte = 0xa5, new_byte = 0x5a;
@@ -322,6 +356,8 @@ int main(int argc, char **argv)
                setup, test_short_write_wrap, teardown);
     g_test_add("/dm-uart-tx/unchanged-power", Fixture, NULL,
                setup, test_unchanged_power, teardown);
+    g_test_add("/dm-uart-tx/disable-in-flight", Fixture, NULL,
+               setup, test_disable_in_flight, teardown);
     g_test_add("/dm-uart-tx/power-cycle", Fixture, NULL,
                setup, test_power_cycle, teardown);
     return g_test_run();

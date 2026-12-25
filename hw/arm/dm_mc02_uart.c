@@ -809,6 +809,9 @@ static void uart_receive(void *opaque, const uint8_t *buf, int size)
     bool accepted = false;
     bool overrun = false;
 
+    if (!uart_rx_allowed(s)) {
+        return;
+    }
     for (int i = 0; i < size; ++i) {
         if (!uart_rx_wire_push(s, buf[i])) {
             s->rx_dropped++;
@@ -933,6 +936,25 @@ static uint64_t dm_mc02_uart_read(void *opaque, hwaddr offset,
     return uart_load(s, offset, size);
 }
 
+static void uart_abort_transfers(DmMc02Uart *s)
+{
+    uart_timer_del(s->dma_tx_timer, &s->dma_tx_next_ns);
+    uart_timer_del(s->tx_timer, &s->tx_next_ns);
+    uart_timer_del(s->rx_timer, &s->rx_next_ns);
+    uart_idle_timer_cancel(s);
+    s->rx_fifo_head = 0;
+    s->rx_fifo_len = 0;
+    s->rx_dma_reserved = false;
+    s->rx_dma_reserved_head = 0;
+    s->rx_dma_reserved_byte = 0;
+    s->rx_wire_head = 0;
+    s->rx_wire_len = 0;
+    s->tx_fifo_head = 0;
+    s->tx_fifo_len = 0;
+    s->dma_tx_started = false;
+    uart_store(s, USART_ISR, USART_ISR_TXE | USART_ISR_TC, 4);
+}
+
 static void dm_mc02_uart_write(void *opaque, hwaddr offset, uint64_t value,
                                unsigned size)
 {
@@ -960,6 +982,10 @@ static void dm_mc02_uart_write(void *opaque, hwaddr offset, uint64_t value,
         uart_store(s, USART_ISR, isr, 4);
         uart_update_irq(s);
         return;
+    }
+    if (offset == USART_CR1 && !(value & USART_CR1_UE) &&
+        (uart_load(s, USART_CR1, 4) & USART_CR1_UE)) {
+        uart_abort_transfers(s);
     }
     old_cr3 = offset == USART_CR3 ? uart_load(s, USART_CR3, 4) : 0;
     uart_store(s, offset, value, size);
@@ -1075,39 +1101,15 @@ void dm_mc02_uart_reset(DmMc02Uart *s)
         return;
     }
     memset(s->regs, 0, sizeof(s->regs));
-    s->rx_fifo_head = 0;
-    s->rx_fifo_len = 0;
-    s->rx_dma_reserved = false;
-    s->rx_dma_reserved_head = 0;
-    s->rx_dma_reserved_byte = 0;
-    s->rx_wire_head = 0;
-    s->rx_wire_len = 0;
+    uart_abort_transfers(s);
     s->rx_dropped = 0;
-    s->tx_fifo_head = 0;
-    s->tx_fifo_len = 0;
     s->tx_dropped = 0;
     s->tx_short_writes = 0;
-    s->dma_tx_started = false;
-    s->rx_next_ns = 0;
-    s->idle_next_ns = 0;
-    s->tx_next_ns = 0;
-    s->dma_tx_next_ns = 0;
     s->irq_level = false;
     s->irq_level_valid = false;
     s->de_level = false;
-    if (s->dma_tx_timer) {
-        timer_del(s->dma_tx_timer);
-    }
-    if (s->tx_timer) {
-        timer_del(s->tx_timer);
-    }
-    if (s->rx_timer) {
-        timer_del(s->rx_timer);
-    }
-    uart_idle_timer_cancel(s);
     s->tx_timing = uart_current_timing(s);
     s->rx_timing = s->tx_timing;
-    uart_store(s, USART_ISR, USART_ISR_TXE | USART_ISR_TC, 4);
     uart_update_irq(s);
 }
 
