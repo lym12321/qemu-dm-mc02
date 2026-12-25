@@ -270,6 +270,12 @@ tests = {
     io,
     hwcore,
   ],
+  'test-dm-dma-mmio': [
+    meson.project_source_root() / 'hw/arm/dm_mc02_dma.c',
+    meson.project_source_root() / 'hw/arm/dm_mc02_dma_endpoint.c',
+    'test-dm-dma-vmstate-stubs.c',
+    hwcore,
+  ],
   'test-dm-dma-subsystem-vmstate': [
     meson.project_source_root() / 'hw/arm/dm_mc02_dma.c',
     meson.project_source_root() / 'hw/arm/dm_mc02_dma_endpoint.c',

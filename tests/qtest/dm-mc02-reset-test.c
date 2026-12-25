@@ -9,6 +9,7 @@
 #define GPIOB_BASE         0x58020400ull
 #define GPIOC_BASE         0x58020800ull
 #define GPIO_MODER         0x00
+#define GPIO_PUPDR         0x0c
 #define GPIO_IDR           0x10
 #define GPIO_ODR           0x14
 #define TIM2_BASE          0x40000000ull
@@ -27,6 +28,7 @@
 #define GPIO_POWER_LATCHES ((1u << 13) | (1u << 14) | (1u << 15))
 #define GPIO_BMI_CS_INACTIVE ((1u << 0) | (1u << 3))
 #define EXTI_FTSR1         0x58000004ull
+#define EXTI_C1IMR1        0x58000080ull
 #define EXTI_PR1           0x58000088ull
 #define AXI_WAVEFORM       0x24000100ull
 #define DMA2_S6CR          0x400204a0ull
@@ -225,6 +227,8 @@ static void test_board_state_gpio_key_and_time(void)
     set_string(qts, "gpio-input", "B2=1");
     set_string(qts, "gpio-input", "B3=1");
     set_string(qts, "gpio-input", "B4=1");
+    g_assert_cmphex(qtest_readl(qts, GPIOA_BASE + GPIO_PUPDR), ==, 0x64000000);
+    qtest_writel(qts, GPIOA_BASE + GPIO_PUPDR, 0x60000000); /* Float PA13. */
     qtest_writel(qts, GPIOA_BASE + GPIO_MODER, 0x4000); /* A7 output. */
     qtest_writel(qts, GPIOA_BASE + GPIO_ODR, 0x80);
     set_string(qts, "vin-mv", "25000");
@@ -236,7 +240,7 @@ static void test_board_state_gpio_key_and_time(void)
     g_assert_cmpuint(qdict_size(qdict_get_qdict(state, "gpio")), ==, 8);
     assert_gpio_bank(state, "B", 0x1e4, 0x0f, 2, 0x12);
     assert_gpio_bank(state, "A", 0x4000, 0x8080, 0x80, 0x80);
-    assert_gpio_bank(state, "H", 0, 0, 0, 0);
+    assert_gpio_bank(state, "H", 0xffffffff, 0, 0, 0);
     assert_led(state, "A7", 0xffffff, 255, "gpio-latch");
     assert_key(state, "A15", false, 1);
     initial_time = qdict_get_int(state, "timestamp_ns");
@@ -249,6 +253,7 @@ static void test_board_state_gpio_key_and_time(void)
      * CMSIS place EXTI PR1 at 0x88 and specify write-one-to-clear; observing
      * the board must not acknowledge this pending falling edge. */
     qtest_writel(qts, EXTI_FTSR1, 0x8000);
+    qtest_writel(qts, EXTI_C1IMR1, 0x8000);
     set_bool(qts, "user-key", true);
     g_assert_cmphex(qtest_readl(qts, GPIOA_BASE + GPIO_IDR), ==, 0x80);
     g_assert_cmphex(qtest_readl(qts, EXTI_PR1), ==, 0x8000);
@@ -294,6 +299,8 @@ static void test_board_state_profile_aliases(void)
         "-machine dm-mc02,board-profile=STM32H723-EVAL");
     QDict *state;
 
+    g_assert_cmphex(qtest_readl(qts, GPIOA_BASE + GPIO_PUPDR), ==, 0x64000000);
+    qtest_writel(qts, GPIOA_BASE + GPIO_PUPDR, 0x24000000); /* Float PA15. */
     qtest_writel(qts, GPIOA_BASE + GPIO_MODER, 1); /* EVAL LED is A0. */
     qtest_writel(qts, GPIOA_BASE + GPIO_ODR, 1);
     state = board_state(qts);
@@ -304,6 +311,7 @@ static void test_board_state_profile_aliases(void)
     qobject_unref(state);
 
     qtest_writel(qts, EXTI_FTSR1, 0x2000);
+    qtest_writel(qts, EXTI_C1IMR1, 0x2000);
     set_string(qts, "gpio-input", "A13=0");
     state = board_state(qts);
     assert_key(state, "A13", true, 0);

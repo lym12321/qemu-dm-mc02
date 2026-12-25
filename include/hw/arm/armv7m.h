@@ -54,6 +54,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ARMv7MState, ARMV7M)
  * + Property "vfp": enable VFP (forwarded to CPU object)
  * + Property "dsp": enable DSP (forwarded to CPU object)
  * + Property "enable-bitband": expose bitbanded IO
+ * + Property "enable-dwt-cyccnt": expose the DWT cycle counter and DEMCR.TRCENA
  * + Property "mpu-ns-regions": number of Non-Secure MPU regions (forwarded
  *   to CPU object pmsav7-dregion property; default is whatever the default
  *   for the CPU is)
@@ -106,6 +107,7 @@ struct ARMv7MState {
     uint32_t mpu_ns_regions;
     uint32_t mpu_s_regions;
     bool enable_bitband;
+    bool enable_dwt_cyccnt;
     bool start_powered_off;
     bool vfp;
     bool dsp;

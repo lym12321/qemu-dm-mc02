@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "qemu/osdep.h"
+#include <glib/gstdio.h>
 #include "libqtest.h"
 #include "qemu/sockets.h"
 
@@ -16,11 +17,14 @@
 #define USART1_TDR        (USART1_BASE + 0x28u)
 #define USART_CR1_RE      (1u << 2)
 #define USART_CR1_TE      (1u << 3)
+#define USART_CR1_UE      (1u << 0)
 #define USART_CR1_TCIE    (1u << 6)
 #define USART_CR1_TXEIE   (1u << 7)
 #define USART_CR3_EIE     (1u << 0)
 #define USART_CR3_DMAT    (1u << 7)
 #define USART_ISR_ORE     (1u << 3)
+#define USART_ISR_REACK   (1u << 22)
+#define USART_ISR_TEACK   (1u << 21)
 #define USART_ISR_TC      (1u << 6)
 #define USART_ICR_ORECF   (1u << 3)
 #define USART_ICR_TCCF    (1u << 6)
@@ -144,7 +148,12 @@ static void test_uart_dma_tx_backpressure(void)
 
     qtest_memwrite(qts, DMA_SOURCE, transmit, count);
     qtest_writel(qts, USART1_BRR, DMA_BAUD_DIVIDER);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_TE);
+    g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_TEACK, ==,
+                    USART_ISR_TEACK);
     qtest_writel(qts, USART1_CR1, USART_CR1_TE);
+    g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_TEACK, ==, 0);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_TE);
     qtest_writel(qts, DMAMUX1_C1CR, DMAMUX_USART1_TX);
     qtest_writel(qts, DMA1_S1NDTR, count);
     qtest_writel(qts, DMA1_S1PAR, USART1_TDR);
@@ -213,7 +222,12 @@ static void test_uart_rx_wire_overrun(void)
     qtest_writel(qts, RCC_D2CCIP2R, 3u << 3);
     qtest_writel(qts, USART1_BRR, UART_RX_BAUD_DIVIDER);
     qtest_writel(qts, NVIC_ISER1, irq_mask);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_RE);
+    g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_REACK, ==,
+                    USART_ISR_REACK);
     qtest_writel(qts, USART1_CR1, USART_CR1_RE);
+    g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_REACK, ==, 0);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_RE);
 
     for (unsigned i = 0; i < capacity; ++i) {
         fill[i] = (uint8_t)i;
@@ -275,7 +289,9 @@ static void test_uart_tx_interrupts(void)
      * USART TC, after the last wire frame, completes the HAL transfer. */
     qtest_writel(qts, RCC_D2CCIP2R, 3u << 3);
     qtest_writel(qts, USART1_BRR, UART_RX_BAUD_DIVIDER);
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_TE);
+    g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_TEACK, ==,
+                    USART_ISR_TEACK);
     qtest_writel(qts, NVIC_ISER1, irq_mask);
     qtest_memwrite(qts, DMA_SOURCE, transmit, sizeof(transmit));
     qtest_writel(qts, DMAMUX1_C1CR, DMAMUX_USART1_TX);
@@ -287,7 +303,8 @@ static void test_uart_tx_interrupts(void)
     qtest_clock_step(qts, 1);
     g_assert_cmphex(qtest_readl(qts, DMA1_S1NDTR), ==, 0);
     qtest_writel(qts, USART1_CR3, 0);
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE | USART_CR1_TCIE);
+    qtest_writel(qts, USART1_CR1,
+                 USART_CR1_UE | USART_CR1_TE | USART_CR1_TCIE);
 
     qtest_clock_step(qts, 2 * UART_RX_FRAME_NS - 1);
     g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_TC, ==, 0);
@@ -299,10 +316,11 @@ static void test_uart_tx_interrupts(void)
     g_assert_cmphex(qtest_readl(qts, USART1_ISR) & USART_ISR_TC, ==, USART_ISR_TC);
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, irq_mask);
 
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_TE);
     qtest_writel(qts, NVIC_ICPR1, irq_mask);
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, 0);
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE | USART_CR1_TCIE);
+    qtest_writel(qts, USART1_CR1,
+                 USART_CR1_UE | USART_CR1_TE | USART_CR1_TCIE);
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, irq_mask);
     qtest_writel(qts, USART1_ICR, USART_ICR_TCCF);
     qtest_writel(qts, NVIC_ICPR1, irq_mask);
@@ -310,11 +328,13 @@ static void test_uart_tx_interrupts(void)
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, 0);
 
     /* CMSIS CR1.TXEIE bit 7 is used by HAL_UART_Transmit_IT. */
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE | USART_CR1_TXEIE);
+    qtest_writel(qts, USART1_CR1,
+                 USART_CR1_UE | USART_CR1_TE | USART_CR1_TXEIE);
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, irq_mask);
-    qtest_writel(qts, USART1_CR1, USART_CR1_TE);
+    qtest_writel(qts, USART1_CR1, USART_CR1_TE | USART_CR1_TXEIE);
     qtest_writel(qts, NVIC_ICPR1, irq_mask);
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, 0);
+    qtest_writel(qts, USART1_CR1, USART_CR1_UE | USART_CR1_TE);
     qtest_quit(qts);
 }
 

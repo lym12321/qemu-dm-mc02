@@ -15,6 +15,7 @@ __email__      = "stefanha@redhat.com"
 
 import sys
 import getopt
+import os
 
 from tracetool import error_write, out, out_open
 import tracetool.backend
@@ -140,7 +141,7 @@ def main(args):
     events = []
     for arg in args[:-1]:
         with open(arg, "r") as fh:
-            events.extend(tracetool.read_events(fh, arg))
+            events.extend(tracetool.read_events(fh, os.path.basename(os.path.normpath(arg).replace('\\', '/'))))
 
     out_open(args[-1])
 

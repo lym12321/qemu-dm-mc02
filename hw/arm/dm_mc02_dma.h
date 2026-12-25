@@ -41,8 +41,9 @@
 #define DM_MC02_DMA_BURST_INCR8  2u
 #define DM_MC02_DMA_BURST_INCR16 3u
 
-typedef void DmMc02DmaStreamEnabled(void *opaque, unsigned stream,
-                                    uint32_t control);
+struct DmMc02Dma;
+typedef void DmMc02DmaStreamEnabled(void *opaque, struct DmMc02Dma *dma,
+                                    uint32_t request_id, hwaddr addr, bool tx);
 
 typedef struct DmMc02Dma {
     MemoryRegion iomem;
@@ -68,6 +69,7 @@ typedef struct DmMc02Dma {
     uint8_t fifo[DM_MC02_DMA_STREAM_COUNT][DM_MC02_DMA_FIFO_BYTES];
     uint8_t fifo_head[DM_MC02_DMA_STREAM_COUNT];
     uint8_t fifo_length[DM_MC02_DMA_STREAM_COUNT];
+    const struct DmMc02Dmamux *dmamux;
     DmMc02DmaStreamEnabled *stream_enabled;
     void *stream_enabled_opaque;
     qemu_irq stream_irq[DM_MC02_DMA_STREAM_COUNT];
@@ -94,6 +96,8 @@ typedef struct DmMc02Dmamux {
     MemoryRegion iomem;
     uint8_t regs[DM_MC02_DMAMUX_REGION_SIZE];
     uint64_t generation;
+    /* Borrowed DMA1/DMA2 array on DMAMUX1. Standalone requests use state. */
+    DmMc02Dma *controllers;
 } DmMc02Dmamux;
 
 /* The H723 DMA subsystem has two stream controllers and two DMAMUX windows.
@@ -120,6 +124,10 @@ typedef struct DmMc02DmaSubsystem {
  * therefore be an MMIO register).  Only one NDTR item is moved per call. */
 bool dm_mc02_dma_request(DmMc02Dma *state, const DmMc02Dmamux *dmamux,
                          uint32_t request_id, hwaddr peripheral_addr);
+bool dm_mc02_dma_has_pending_request(DmMc02Dma *state,
+                                     const DmMc02Dmamux *dmamux,
+                                     uint32_t request_id,
+                                     hwaddr peripheral_addr);
 
 /* Service one request through a board-independent endpoint callback.  The
  * endpoint is used instead of address_space_memory for the peripheral data
@@ -167,7 +175,9 @@ bool dm_mc02_dma_advance_stream(DmMc02Dma *state, unsigned stream,
  * across circular reloads. Zero denotes an unconfigured or invalid stream. */
 uint32_t dm_mc02_dma_transfer_length(const DmMc02Dma *state, unsigned stream);
 
+/* Called synchronously after EN rises. A pending RX beat may complete here. */
 void dm_mc02_dma_set_stream_enabled_callback(DmMc02Dma *state,
+                                              const DmMc02Dmamux *dmamux,
                                               DmMc02DmaStreamEnabled *callback,
                                               void *opaque);
 

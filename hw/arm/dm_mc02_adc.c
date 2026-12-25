@@ -2515,6 +2515,15 @@ void dm_mc02_adc_set_dma_endpoint(DmMc02Adc *state, bool enabled)
     state->dma_endpoint_enabled = enabled;
 }
 
+bool dm_mc02_adc_dma_stream_matches(const DmMc02Adc *state,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr)
+{
+    return state && dma && dma->dmamux && state->dmamux == dma->dmamux &&
+           state->dma_request_id == request_id &&
+           state->dma_peripheral_addr == addr;
+}
+
 void dm_mc02_adc_dma_stream_enabled(DmMc02Adc *state)
 {
     if (!state || !state->dma || !state->dmamux ||

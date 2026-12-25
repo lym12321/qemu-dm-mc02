@@ -63,7 +63,12 @@ static QTestState *execution_start_image(const char *machine,
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(write(fd, image, size), ==, size);
     g_assert_cmpint(close(fd), ==, 0);
+#ifdef _WIN32
+    /* libqtest uses CreateProcess directly on Windows. */
+    quoted_path = g_strdup_printf("\"%s\"", path);
+#else
     quoted_path = g_shell_quote(path);
+#endif
     qts = qtest_initf("-machine %s -nodefaults -accel tcg,thread=single "
                       "-S -icount " EXECUTION_ICOUNT " -kernel %s %s",
                       machine, quoted_path, extra_args ?: "");
@@ -2041,10 +2046,19 @@ static void test_gpio_exti_reaches_native_nvic(void)
         qts, "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine', "
         "'property': 'gpio-input', 'value': 'A15=0' } }");
 
-    /* ST CMSIS/HAL PR1 is at 0x88. An edge latches while IMR1 masks IRQ. */
-    g_assert_cmphex(qtest_readl(qts, EXTI_PR1), ==, line_mask);
+    /* RM0468: only unmasked edges set CPU pending. */
+    g_assert_cmphex(qtest_readl(qts, EXTI_PR1), ==, 0);
     g_assert_false(qtest_get_irq(qts, TEST_EXTI_IRQ));
     qtest_writel(qts, EXTI_C1IMR1, line_mask);
+    g_assert_false(qtest_get_irq(qts, TEST_EXTI_IRQ));
+    qtest_qmp_assert_success(
+        qts, "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine', "
+        "'property': 'gpio-input', 'value': 'A15=1' } }");
+    g_assert_cmphex(qtest_readl(qts, EXTI_PR1), ==, 0);
+    qtest_qmp_assert_success(
+        qts, "{ 'execute': 'qom-set', 'arguments': { 'path': '/machine', "
+        "'property': 'gpio-input', 'value': 'A15=0' } }");
+    g_assert_cmphex(qtest_readl(qts, EXTI_PR1), ==, line_mask);
     g_assert_true(qtest_get_irq(qts, TEST_EXTI_IRQ));
     g_assert_cmphex(qtest_readl(qts, NVIC_ISPR1) & irq_mask, ==, irq_mask);
 

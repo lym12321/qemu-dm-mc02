@@ -11,12 +11,19 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include "dm-vmstate-file.h"
 
 extern unsigned dm_mc02_spi_sync_calls;
 extern unsigned dm_mc02_spi_restore_selected_mask_calls;
 
 static int temp_fd;
 static unsigned target_select_calls;
+static unsigned irq_calls;
+
+static void count_irq(void *opaque, unsigned pin, bool level)
+{
+    irq_calls++;
+}
 
 static QEMUFile *open_test_file(bool write)
 {
@@ -27,7 +34,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);
@@ -89,9 +96,10 @@ static void prepare_sensor(DmMc02Bmi088 *state, bool accel)
 static void prepare_source(DmMc02Bmi088SpiLink *state)
 {
     memset(state, 0, sizeof(*state));
-    state->spi.cr1 = 1;
+    state->spi.cr1 = 0x201;
+    state->spi.ier = 8;
     state->spi.cr2 = 0x1234;
-    state->spi.cfg1 = 0x11223344;
+    state->spi.cfg1 = 0x1122c344;
     state->spi.cfg2 = 0x55667788;
     state->spi.transfer_remaining = 0x234;
     state->spi.rx = 0xa5;
@@ -107,6 +115,7 @@ static void prepare_source(DmMc02Bmi088SpiLink *state)
     state->accel.fifo[2] = 0x84;
     state->gyro.fifo_head = 1;
     state->gyro.fifo_length = 8;
+    state->gyro.gyro_drdy_clear_time_ns = 310000;
     state->accel_spi.command_seen = true;
     state->accel_spi.read_transfer = true;
     state->accel_spi.dummy_pending = false;
@@ -126,6 +135,8 @@ static void seed_destination_runtime(DmMc02Bmi088SpiLink *state)
     prepare_sensor(&state->gyro, false);
     state->accel_spi.bmi = &state->accel;
     state->gyro_spi.bmi = &state->gyro;
+    state->gyro.irq = count_irq;
+    irq_calls = 0;
     state->spi.selected_mask = 1;
     state->spi.dma_request_active = true;
     state->spi.targets[0].select = target_select_sentinel;
@@ -149,6 +160,9 @@ static void test_round_trip_restores_link_without_cs_callback(void)
     g_assert_cmpint(load_link(&restored), ==, 0);
 
     g_assert_cmpuint(restored.spi.cr1, ==, source.spi.cr1);
+    g_assert_cmpuint(restored.spi.ier, ==, source.spi.ier);
+    g_assert_cmpuint(restored.gyro.gyro_drdy_clear_time_ns, ==, 310000);
+    g_assert_cmpuint(irq_calls, ==, 2);
     g_assert_cmpuint(restored.spi.transfer_remaining, ==,
                      source.spi.transfer_remaining);
     g_assert_cmpuint(restored.spi.rx, ==, source.spi.rx);
@@ -197,6 +211,7 @@ static void test_rejects_mismatched_static_die_before_runtime_sync(void)
     g_assert_true(restored.accel_spi.bmi == &restored.accel);
     g_assert_true(restored.accel_spi.bmi == accel);
     g_assert_true(framer == &restored.accel_spi);
+    g_assert_cmpuint(irq_calls, ==, 0);
     g_assert_cmpuint(dm_mc02_spi_sync_calls, ==, 0);
     g_assert_cmpuint(dm_mc02_spi_restore_selected_mask_calls, ==, 0);
     g_assert_cmpuint(target_select_calls, ==, 0);

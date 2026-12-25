@@ -129,8 +129,9 @@ static void dm_mc02_gpio_write(void *opaque, hwaddr offset, uint64_t value,
                  * BSRR lane before applying its atomic set/reset action. */
                 uint32_t command = (lane_value << shift) & lane_mask;
 
-                bank->odr = (bank->odr | (command & 0xffff)) &
-                            ~(command >> 16 & 0xffff);
+                /* BSx takes priority when BRx is set in the same write. */
+                bank->odr = (bank->odr & ~(command >> 16)) |
+                            (command & 0xffff);
             } else {
                 uint32_t *target;
                 uint32_t old_value;
@@ -172,7 +173,7 @@ static void dm_mc02_gpio_write(void *opaque, hwaddr offset, uint64_t value,
                     next &= 0xffff;
                 }
                 *target = next;
-                if (reg == GPIO_MODER || reg == GPIO_AFR0 ||
+                if (reg == GPIO_MODER || reg == GPIO_PUPDR || reg == GPIO_AFR0 ||
                     reg == GPIO_AFR1) {
                     config_changed = old_value != next;
                 }
@@ -231,10 +232,14 @@ void dm_mc02_gpio_reset(DmMc02GpioBank *bank)
     if (!bank) {
         return;
     }
-    bank->moder = 0;
+    /* H723 keeps the SWJ pins on ports A and B in alternate function. */
+    bank->moder = bank->bank_index == 0 ? 0xabffffff :
+                  bank->bank_index == 1 ? 0xfffffebf : UINT32_MAX;
     bank->otyper = 0;
-    bank->ospeedr = 0;
-    bank->pupdr = 0;
+    bank->ospeedr = bank->bank_index == 0 ? 0x0c000000 :
+                    bank->bank_index == 1 ? 0xc0 : 0;
+    bank->pupdr = bank->bank_index == 0 ? 0x64000000 :
+                  bank->bank_index == 1 ? 0x100 : 0;
     bank->idr = 0;
     bank->odr = 0;
     bank->afr0 = 0;

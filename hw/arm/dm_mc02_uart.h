@@ -157,10 +157,11 @@ void dm_mc02_uart_set_dma_endpoint(DmMc02Uart *state, bool enabled);
 /* Notify the UART that its mapped TX stream was enabled.  This is optional
  * when CR3.DMAT is written after DMA EN; it is the explicit board-level
  * trigger when DMA EN is written first. */
+bool dm_mc02_uart_dma_stream_matches(const DmMc02Uart *state,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr,
+                                     bool tx);
 void dm_mc02_uart_dma_tx_stream_enabled(DmMc02Uart *state);
-
-/* Notify the UART that its mapped RX stream was enabled, so bytes which
- * arrived while the stream was disabled can be drained from the RX queues. */
 void dm_mc02_uart_dma_rx_stream_enabled(DmMc02Uart *state);
 
 #endif

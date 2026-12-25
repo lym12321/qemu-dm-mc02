@@ -1,5 +1,6 @@
 /* Focused VMState contract test for the GPIO/SYSCFG/EXTI SoC boundary. */
 #include "qemu/osdep.h"
+#include "dm-vmstate-file.h"
 #include "hw/arm/dm_mc02_gpio_exti.h"
 #include "hw/irq.h"
 #include "migration/migration.h"
@@ -41,7 +42,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);
@@ -256,10 +257,15 @@ static void test_exti_pending_address_and_mask_projection(void)
     exti.iomem.ops->write(&exti, EXTI_FTSR1, line, 4);
     dm_mc02_exti_set_line(&exti, 15, true);
     dm_mc02_exti_set_line(&exti, 15, false);
-    g_assert_cmphex(exti.iomem.ops->read(&exti, EXTI_PR1, 4), ==, line);
+    g_assert_cmphex(exti.iomem.ops->read(&exti, EXTI_PR1, 4), ==, 0);
     g_assert_false(levels[1]);
 
     exti.iomem.ops->write(&exti, EXTI_C1IMR1, line, 4);
+    g_assert_false(levels[1]);
+    dm_mc02_exti_set_line(&exti, 15, true);
+    g_assert_cmphex(exti.iomem.ops->read(&exti, EXTI_PR1, 4), ==, 0);
+    dm_mc02_exti_set_line(&exti, 15, false);
+    g_assert_cmphex(exti.iomem.ops->read(&exti, EXTI_PR1, 4), ==, line);
     g_assert_true(levels[1]);
     /* CMSIS places D3PCR1H at 0x14; it is not a PR1 alias. */
     exti.iomem.ops->write(&exti, EXTI_D3PCR1H, line, 4);

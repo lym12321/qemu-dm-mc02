@@ -9,7 +9,6 @@
 #include "hw/arm/dm_mc02_wwdg.h"
 #include "hw/arm/dm_mc02_wwdg_timing.h"
 #include "qemu/timer.h"
-#include "sysemu/reset.h"
 #include "sysemu/runstate.h"
 
 static uint64_t dm_mc02_wwdg_tick_ns(const DmMc02Wwdg *s)
@@ -317,10 +316,8 @@ static const MemoryRegionOps dm_mc02_wwdg_ops = {
     .impl.unaligned = true,
 };
 
-void dm_mc02_wwdg_reset(void *opaque)
+void dm_mc02_wwdg_reset(DmMc02Wwdg *s)
 {
-    DmMc02Wwdg *s = opaque;
-
     if (!s) {
         return;
     }
@@ -346,8 +343,12 @@ void dm_mc02_wwdg_init(DmMc02Wwdg *state, Object *owner, uint64_t clock_hz)
                           "dm-mc02.wwdg1", DM_MC02_WWDG_REGION_SIZE);
     state->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                 dm_mc02_wwdg_timer, state);
-    qemu_register_reset(dm_mc02_wwdg_reset, state);
     dm_mc02_wwdg_reset(state);
+}
+
+void dm_mc02_wwdg_cleanup(DmMc02Wwdg *state)
+{
+    g_clear_pointer(&state->timer, timer_free);
 }
 
 void dm_mc02_wwdg_set_irq(DmMc02Wwdg *state, qemu_irq irq)

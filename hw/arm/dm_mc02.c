@@ -2,11 +2,13 @@
  * DM-MC02 minimal board model.
  *
  * M1/M2 model the Cortex-M7 execution core, the STM32H723 memory map, the
- * polled subset of SPI2 needed to exercise the two BMI088 dies, and the
+ * SPI2 and interrupt paths for both BMI088 dies, and the
  * board-specific DMA/WS2812 observation path. The rest of the H723 peripheral
  * matrix remains separate milestones.
  */
 #include "qemu/osdep.h"
+#include "qemu/accel.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
@@ -68,9 +70,6 @@
 
 #define DM_MC02_GPIO_BANKS   DM_MC02_BOARD_GPIO_BANK_COUNT
 #define DM_MC02_TIM8_DIER_CC1DE (1u << 9)
-#define DM_MC02_DMA_CR_DIR_P2M    0u
-#define DM_MC02_DMA_CR_DIR_M2P    (1u << 6)
-#define DM_MC02_DMA_CR_DIR_M2M    (2u << 6)
 
 #define DM_MC02_SPI_TXDR          0x20
 #define DM_MC02_SPI_RXDR          0x30
@@ -132,7 +131,7 @@ struct DmMc02MachineState {
     size_t initialized_uart_count;
     DmMc02Fdcan fdcan[3];
     size_t initialized_fdcan_count;
-    CanBusState *canbus;
+    CanBusState *canbus[3];
     DmMc02TriggerBus trigger_bus;
     DmMc02Adc adc[2];
     DmMc02AdcCommon adc12_common;
@@ -160,6 +159,11 @@ struct DmMc02MachineState {
     DmMc02ResetInput reset_input;
     qemu_irq sysresetreq_irq;
     DmMc02Bmi088SpiLink bmi_spi_link;
+    bool imu_stationary;
+    float imu_up[3];
+    QEMUTimer *imu_timer;
+    int64_t imu_next_ns[2];
+    uint64_t imu_period_ns[2];
     DmMc02Spi spi1_state;
     QEMUTimer *ws2812_timer;
     uint32_t ws2812_led_rgb;
@@ -177,6 +181,7 @@ struct DmMc02MachineState {
     uint32_t imu_seed;
     bool accurate_timing;
     bool fdcan_host_ack;
+    bool port_host_ack[DM_MC02_BOARD_FDCAN_COUNT];
     bool adc_accurate_timing;
     bool adc_power_model;
     bool adc_dma_endpoint;
@@ -194,6 +199,7 @@ struct DmMc02MachineState {
     uint64_t usart16_kernel_clock_hz;
     uint64_t usart234578_kernel_clock_hz;
     uint16_t external_gpio[DM_MC02_GPIO_BANKS];
+    uint16_t driven_gpio[DM_MC02_GPIO_BANKS];
     char *gpio_input_spec;
 };
 
@@ -229,10 +235,61 @@ static uint32_t dm_mc02_bmi088_retained(void *opaque, uint64_t source_id)
                                           source_id) ? 2u : 0u);
 }
 
+static void dm_mc02_imu_schedule(DmMc02MachineState *s)
+{
+    DmMc02Bmi088SpiLink *link = &s->bmi_spi_link;
+    int64_t deadline = link->gyro.gyro_drdy_clear_time_ns;
+
+    if (s->imu_stationary) {
+        DmMc02Bmi088 *dies[] = { &link->accel, &link->gyro };
+
+        for (unsigned i = 0; i < ARRAY_SIZE(dies); ++i) {
+            uint64_t period = dm_mc02_bmi088_drdy_period_ns(dies[i]);
+
+            if (period != s->imu_period_ns[i]) {
+                s->imu_period_ns[i] = period;
+                s->imu_next_ns[i] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + period;
+            }
+            if (period && (!deadline || s->imu_next_ns[i] < deadline)) {
+                deadline = s->imu_next_ns[i];
+            }
+        }
+    }
+    if (!deadline) {
+        timer_del(s->imu_timer);
+    } else if (timer_expire_time_ns(s->imu_timer) != deadline) {
+        timer_mod(s->imu_timer, deadline);
+    }
+}
+
+static void dm_mc02_imu_tick(void *opaque)
+{
+    DmMc02MachineState *s = opaque;
+    DmMc02Bmi088 *dies[] = { &s->bmi_spi_link.accel, &s->bmi_spi_link.gyro };
+    static const float zero_rate[3];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    dm_mc02_bmi088_expire_drdy(&s->bmi_spi_link.gyro, now);
+    for (unsigned i = 0; i < ARRAY_SIZE(dies); ++i) {
+        int64_t period = s->imu_period_ns[i];
+        int64_t due = s->imu_next_ns[i];
+
+        if (period && due <= now) {
+            /* Preserve sensor phase, coalescing samples missed by the host. */
+            due += (now - due) / period * period;
+            s->imu_next_ns[i] = due + period;
+            dm_mc02_bmi088_sample(dies[i], dies[i]->accel ? s->imu_up : zero_rate,
+                                   0, due, now);
+        }
+    }
+    dm_mc02_imu_schedule(s);
+}
+
 static void dm_mc02_bmi088_source_changed(void *opaque)
 {
     DmMc02MachineState *s = opaque;
 
+    dm_mc02_imu_schedule(s);
     dm_mc02_cosim_link_notify_imu_source_changed(&s->cosim);
 }
 
@@ -368,8 +425,26 @@ static void dm_mc02_set_fdcan_host_ack(Object *obj, bool enabled,
 
     (void)errp;
     s->fdcan_host_ack = enabled;
+    for (size_t i = 0; i < ARRAY_SIZE(s->port_host_ack); ++i) {
+        s->port_host_ack[i] = enabled;
+    }
     for (size_t i = 0; i < s->initialized_fdcan_count; ++i) {
         dm_mc02_fdcan_set_host_ack(&s->fdcan[i], enabled);
+    }
+}
+
+static void dm_mc02_port_host_ack(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    DmMc02MachineState *s = DM_MC02_MACHINE(obj);
+    unsigned index = GPOINTER_TO_UINT(opaque);
+    bool enabled = s->port_host_ack[index];
+
+    if (visit_type_bool(v, name, &enabled, errp) && visit_is_input(v)) {
+        s->port_host_ack[index] = enabled;
+        if (index < s->initialized_fdcan_count) {
+            dm_mc02_fdcan_set_host_ack(&s->fdcan[index], enabled);
+        }
     }
 }
 
@@ -479,12 +554,15 @@ static void dm_mc02_set_board_profile(Object *obj, const char *value,
         return;
     }
     s->board = board;
+    s->user_key_pressed = false;
     g_free(s->gpio_input_spec);
     s->gpio_input_spec = NULL;
     memset(s->external_gpio, 0, sizeof(s->external_gpio));
+    memset(s->driven_gpio, 0, sizeof(s->driven_gpio));
     user_key = board->devices.user_key;
     if (dm_mc02_board_pin_valid(s, user_key)) {
         s->external_gpio[user_key.bank] = UINT16_C(1) << user_key.pin;
+        s->driven_gpio[user_key.bank] = s->external_gpio[user_key.bank];
         s->gpio_input_spec = g_strdup_printf("%c%u=1", 'A' + user_key.bank,
                                              user_key.pin);
     }
@@ -599,13 +677,13 @@ static void dm_mc02_set_user_key(Object *obj, bool pressed, Error **errp)
     DmMc02BoardPin pin = s->board->devices.user_key;
     uint32_t mask = dm_mc02_board_pin_mask(s, pin);
 
-    (void)errp;
-    s->user_key_pressed = pressed;
-    if (dm_mc02_board_pin_valid(s, pin)) {
-        s->external_gpio[pin.bank] =
-            (s->external_gpio[pin.bank] & ~mask) |
-            (pressed ? 0 : mask);
+    if (!mask) {
+        error_setg(errp, "%s has no user key", s->board->name);
+        return;
     }
+    s->user_key_pressed = pressed;
+    s->external_gpio[pin.bank] = (s->external_gpio[pin.bank] & ~mask) |
+                                 (pressed ? 0 : mask);
     g_free(s->gpio_input_spec);
     s->gpio_input_spec = g_strdup_printf("%c%u=%u", 'A' + pin.bank,
                                          pin.pin, pressed ? 0 : 1);
@@ -619,7 +697,7 @@ static char *dm_mc02_get_gpio_input(Object *obj, Error **errp)
     DmMc02MachineState *s = DM_MC02_MACHINE(obj);
 
     (void)errp;
-    return g_strdup(s->gpio_input_spec ? s->gpio_input_spec : "A15=1");
+    return g_strdup(s->gpio_input_spec ? s->gpio_input_spec : "");
 }
 
 static bool dm_mc02_parse_gpio_input(const char *value, unsigned *bank,
@@ -663,6 +741,7 @@ static void dm_mc02_set_gpio_input(Object *obj, const char *value,
     if (!dm_mc02_parse_gpio_input(value, &bank, &pin, &level, errp)) {
         return;
     }
+    s->driven_gpio[bank] |= UINT16_C(1) << pin;
     s->external_gpio[bank] = (s->external_gpio[bank] &
                               ~(UINT16_C(1) << pin)) |
                              (level ? UINT16_C(1) << pin : 0);
@@ -677,6 +756,22 @@ static void dm_mc02_set_gpio_input(Object *obj, const char *value,
     }
 }
 
+static void dm_mc02_sample_bank(DmMc02MachineState *s, unsigned bank)
+{
+    DmMc02GpioBank *gpio = &s->gpio_exti.gpio[bank];
+    uint16_t levels = s->external_gpio[bank];
+
+    /* Only undriven digital inputs follow the internal pull-up. */
+    for (unsigned pin = 0; pin < 16; ++pin) {
+        if (!(s->driven_gpio[bank] & (1u << pin)) &&
+            ((gpio->moder >> (2 * pin)) & 3) == 0 &&
+            ((gpio->pupdr >> (2 * pin)) & 3) == 1) {
+            levels |= 1u << pin;
+        }
+    }
+    dm_mc02_gpio_set_input(gpio, UINT16_MAX, levels);
+}
+
 static void dm_mc02_apply_gpio_inputs(DmMc02MachineState *s)
 {
     if (!s || !s->gpio_ready) {
@@ -687,8 +782,7 @@ static void dm_mc02_apply_gpio_inputs(DmMc02MachineState *s)
                            DM_MC02_GPIO_BANKS;
 
     for (unsigned bank = 0; bank < bank_count; ++bank) {
-        dm_mc02_gpio_set_input(&s->gpio_exti.gpio[bank], UINT16_MAX,
-                               s->external_gpio[bank]);
+        dm_mc02_sample_bank(s, bank);
     }
     for (unsigned line = 0; line < 16; ++line) {
         unsigned bank = dm_mc02_syscfg_get_exti_port(&s->gpio_exti.syscfg,
@@ -696,9 +790,47 @@ static void dm_mc02_apply_gpio_inputs(DmMc02MachineState *s)
 
         if (bank < bank_count) {
             dm_mc02_exti_set_line(&s->gpio_exti.exti, line,
-                                  (s->external_gpio[bank] >> line) & 1u);
+                                  (s->gpio_exti.gpio[bank].idr >> line) & 1u);
         }
     }
+}
+
+static void dm_mc02_bmi_irq(void *opaque, unsigned output, bool level)
+{
+    DmMc02MachineState *s = opaque;
+    DmMc02BoardPin pin = s->board->devices.bmi_int[output - 1];
+    uint16_t mask = dm_mc02_board_pin_mask(s, pin);
+
+    if (!mask) {
+        return;
+    }
+    s->driven_gpio[pin.bank] |= mask;
+    if (level) {
+        s->external_gpio[pin.bank] |= mask;
+    } else {
+        s->external_gpio[pin.bank] &= ~mask;
+    }
+    dm_mc02_gpio_set_input(&s->gpio_exti.gpio[pin.bank], mask,
+                           s->external_gpio[pin.bank]);
+    if (dm_mc02_syscfg_get_exti_port(&s->gpio_exti.syscfg, pin.pin) == pin.bank) {
+        dm_mc02_exti_set_line(&s->gpio_exti.exti, pin.pin, level);
+    }
+}
+
+static bool dm_mc02_get_imu_stationary(Object *obj, Error **errp)
+{
+    return DM_MC02_MACHINE(obj)->imu_stationary;
+}
+
+static void dm_mc02_set_imu_stationary(Object *obj, bool enabled, Error **errp)
+{
+    DmMc02MachineState *s = DM_MC02_MACHINE(obj);
+
+    if (s->board_profile_locked) {
+        error_setg(errp, "imu-stationary is a startup option");
+        return;
+    }
+    s->imu_stationary = enabled;
 }
 
 static void dm_mc02_set_iwdg_boot_grace(Object *obj, const char *value,
@@ -1209,6 +1341,31 @@ static bool dm_mc02_parse_vector(const char *value, double vector[3],
     return true;
 }
 
+static char *dm_mc02_get_imu_up(Object *obj, Error **errp)
+{
+    const float *up = DM_MC02_MACHINE(obj)->imu_up;
+
+    return g_strdup_printf("%.9g:%.9g:%.9g", up[0], up[1], up[2]);
+}
+
+static void dm_mc02_set_imu_up(Object *obj, const char *value, Error **errp)
+{
+    DmMc02MachineState *s = DM_MC02_MACHINE(obj);
+    double vector[3];
+
+    if (!dm_mc02_parse_vector(value, vector, "imu-up", errp)) {
+        return;
+    }
+    double length = hypot(hypot(vector[0], vector[1]), vector[2]);
+    if (!isfinite(length) || length == 0) {
+        error_setg(errp, "imu-up requires a finite nonzero direction");
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(vector); ++i) {
+        s->imu_up[i] = vector[i] / length;
+    }
+}
+
 static char *dm_mc02_get_imu_vector(Object *obj, bool accel, bool random_walk,
                                     Error **errp)
 {
@@ -1442,13 +1599,21 @@ static void dm_mc02_machine_instance_init(Object *obj)
     DmMc02MachineState *s = DM_MC02_MACHINE(obj);
     DmMc02BoardPin user_key;
 
+    static const char *const bus_names[] = { "canbus", "canbus2", "canbus3" };
+
     s->board = dm_mc02_board_dm_mc02();
     object_initialize_child(obj, "reset-input", &s->reset_input,
                             TYPE_DM_MC02_RESET_INPUT);
-    object_property_add_link(obj, "canbus", TYPE_CAN_BUS,
-                             (Object **)&s->canbus,
-                             object_property_allow_set_link,
-                             OBJ_PROP_LINK_STRONG);
+    for (unsigned i = 0; i < ARRAY_SIZE(bus_names); i++) {
+        g_autofree char *ack = g_strdup_printf("fdcan%u-host-ack", i + 1);
+
+        object_property_add(obj, ack, "bool", dm_mc02_port_host_ack,
+                            dm_mc02_port_host_ack, NULL, GUINT_TO_POINTER(i));
+        object_property_add_link(obj, bus_names[i], TYPE_CAN_BUS,
+                                 (Object **)&s->canbus[i],
+                                 object_property_allow_set_link,
+                                 OBJ_PROP_LINK_STRONG);
+    }
     object_property_add_str(obj, "board-profile",
                             dm_mc02_get_board_profile,
                             dm_mc02_set_board_profile);
@@ -1461,6 +1626,7 @@ static void dm_mc02_machine_instance_init(Object *obj)
     s->mcu_powered = true;
     user_key = s->board->devices.user_key;
     s->external_gpio[user_key.bank] = UINT16_C(1) << user_key.pin;
+    s->driven_gpio[user_key.bank] = s->external_gpio[user_key.bank];
     s->gpio_input_spec = g_strdup_printf("%c%u=1", 'A' + user_key.bank,
                                          user_key.pin);
     /* The current host has enough headroom for the real board ADC cadence;
@@ -1552,6 +1718,11 @@ static void dm_mc02_machine_instance_init(Object *obj)
                         dm_mc02_get_can_execution_state, NULL, NULL, NULL);
     object_property_add_str(obj, "vin-mv", dm_mc02_get_vin_mv,
                             dm_mc02_set_vin_mv);
+    s->imu_up[2] = 1;
+    object_property_add_str(obj, "imu-up", dm_mc02_get_imu_up,
+                            dm_mc02_set_imu_up);
+    object_property_add_bool(obj, "imu-stationary", dm_mc02_get_imu_stationary,
+                             dm_mc02_set_imu_stationary);
     object_property_add_str(obj, "imu-noise-gyro-dps",
                             dm_mc02_get_gyro_noise,
                             dm_mc02_set_gyro_noise);
@@ -1621,86 +1792,54 @@ static void dm_mc02_machine_instance_init(Object *obj)
                             dm_mc02_set_iwdg_lsi_error_ppm);
 }
 
-static void dm_mc02_dma_stream_enabled(void *opaque, unsigned stream,
-                                        uint32_t control)
+static void dm_mc02_dma_stream_enabled(void *opaque, DmMc02Dma *dma,
+                                        uint32_t request_id, hwaddr addr,
+                                        bool tx)
 {
     DmMc02MachineState *s = opaque;
-    const DmMc02BoardDmaUartRoute *route;
 
-    if (!(control & DM_MC02_DMA_CR_EN)) {
-        return;
-    }
-    if ((control & (3u << 6)) == DM_MC02_DMA_CR_DIR_M2P &&
-        s->bmi_spi_link.spi.dma_tx.dma == &s->dma_subsystem.dma[0] &&
-        stream == s->bmi_spi_link.spi.dma_tx.stream &&
-        s->bmi_spi_link.spi.dma_tx_timer) {
-        /* Start after the CR write has returned to the guest.  The timer
-         * callback advances exactly one item and re-arms itself only while
-         * NDTR remains. */
-        timer_mod(s->bmi_spi_link.spi.dma_tx_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
-    }
-    if ((control & (3u << 6)) == DM_MC02_DMA_CR_DIR_P2M &&
-        s->bmi_spi_link.spi.dma_rx.dma == &s->dma_subsystem.dma[0] &&
-        stream == s->bmi_spi_link.spi.dma_rx.stream) {
-        dm_mc02_spi_dma_rx_stream_enabled(&s->bmi_spi_link.spi);
-    }
-    if ((control & (3u << 6)) == DM_MC02_DMA_CR_DIR_P2M) {
-        /* ADC1's request source is level-like while ADC_DR/EOC is pending;
-         * the DMA endpoint matcher still selects only the configured request
-         * and PAR, so unrelated stream enables do not consume it. */
-        dm_mc02_adc_dma_stream_enabled(&s->adc[0]);
-        dm_mc02_adc_common_dma_stream_enabled(s);
-    }
-    for (size_t i = 0; i < s->board->dma1_uart_route_count; ++i) {
-        route = &s->board->dma1_uart_routes[i];
-        if (route->stream != stream) {
-            continue;
+    DmMc02Spi *controllers[] = { &s->spi1_state, &s->bmi_spi_link.spi };
+
+    for (size_t i = 0; i < ARRAY_SIZE(controllers); ++i) {
+        DmMc02Spi *spi = controllers[i];
+
+        if (dm_mc02_spi_dma_stream_matches(spi, dma, request_id, addr, tx)) {
+            if (tx) {
+                dm_mc02_spi_dma_tx_stream_enabled(spi);
+            } else {
+                dm_mc02_spi_dma_rx_stream_enabled(spi);
+            }
+            return;
         }
-        if (route->tx && (control & (3u << 6)) == DM_MC02_DMA_CR_DIR_M2P) {
-            dm_mc02_uart_dma_tx_stream_enabled(&s->uart[route->uart_index]);
-        } else if (!route->tx &&
-                   (control & (3u << 6)) == DM_MC02_DMA_CR_DIR_P2M) {
-            dm_mc02_uart_dma_rx_stream_enabled(&s->uart[route->uart_index]);
+    }
+    if (!tx) {
+        hwaddr common = s->board->soc->adc_common_base;
+
+        for (size_t i = 0; i < ARRAY_SIZE(s->adc); ++i) {
+            if (dm_mc02_adc_dma_stream_matches(&s->adc[i], dma, request_id, addr)) {
+                dm_mc02_adc_dma_stream_enabled(&s->adc[i]);
+                return;
+            }
+        }
+        if (request_id == s->board->adc1_request &&
+            (addr == common + DM_MC02_ADC_COMMON_CDR_OFFSET ||
+             addr == common + DM_MC02_ADC_COMMON_CDR2_OFFSET)) {
+            dm_mc02_adc_common_dma_stream_enabled(s);
+            return;
+        }
+    }
+
+    for (unsigned i = 0; i < s->board->uart_count; ++i) {
+        if (dm_mc02_uart_dma_stream_matches(&s->uart[i], dma, request_id,
+                                             addr, tx)) {
+            if (tx) {
+                dm_mc02_uart_dma_tx_stream_enabled(&s->uart[i]);
+            } else {
+                dm_mc02_uart_dma_rx_stream_enabled(&s->uart[i]);
+            }
         }
     }
 }
-
-static void dm_mc02_uart_dma2_stream_enabled(void *opaque, unsigned stream,
-                                             uint32_t control)
-{
-    DmMc02MachineState *s = opaque;
-    const DmMc02BoardDmaUartRoute *route;
-
-    if (!(control & DM_MC02_DMA_CR_EN)) {
-        return;
-    }
-    if ((control & (3u << 6)) == DM_MC02_DMA_CR_DIR_M2P &&
-        s->bmi_spi_link.spi.dma_tx.dma == &s->dma_subsystem.dma[1] &&
-        stream == s->bmi_spi_link.spi.dma_tx.stream &&
-        s->bmi_spi_link.spi.dma_tx_timer) {
-        timer_mod(s->bmi_spi_link.spi.dma_tx_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
-    }
-    if ((control & (3u << 6)) == DM_MC02_DMA_CR_DIR_P2M &&
-        s->bmi_spi_link.spi.dma_rx.dma == &s->dma_subsystem.dma[1] &&
-        stream == s->bmi_spi_link.spi.dma_rx.stream) {
-        dm_mc02_spi_dma_rx_stream_enabled(&s->bmi_spi_link.spi);
-    }
-    for (size_t i = 0; i < s->board->dma2_uart_route_count; ++i) {
-        route = &s->board->dma2_uart_routes[i];
-        if (route->stream != stream) {
-            continue;
-        }
-        if (route->tx && (control & (3u << 6)) == DM_MC02_DMA_CR_DIR_M2P) {
-            dm_mc02_uart_dma_tx_stream_enabled(&s->uart[route->uart_index]);
-        } else if (!route->tx &&
-                   (control & (3u << 6)) == DM_MC02_DMA_CR_DIR_P2M) {
-            dm_mc02_uart_dma_rx_stream_enabled(&s->uart[route->uart_index]);
-        }
-    }
-}
-
 static void dm_mc02_tim8_update(void *opaque)
 {
     DmMc02MachineState *s = opaque;
@@ -1895,7 +2034,20 @@ static void dm_mc02_gpio_odr_changed(void *opaque, unsigned bank,
     if (!s || !s->board) {
         return;
     }
-    (void)odr;
+    if (s->gpio_ready) {
+        DmMc02GpioBank *gpio = &s->gpio_exti.gpio[bank];
+        uint16_t old = gpio->idr;
+
+        dm_mc02_sample_bank(s, bank);
+        for (unsigned changed = old ^ gpio->idr; changed; changed &= changed - 1) {
+            unsigned line = ctz32(changed);
+
+            if (dm_mc02_syscfg_get_exti_port(&s->gpio_exti.syscfg, line) == bank) {
+                dm_mc02_exti_set_line(&s->gpio_exti.exti, line,
+                                      (gpio->idr >> line) & 1u);
+            }
+        }
+    }
     dm_mc02_refresh_board_outputs(s, bank);
 }
 
@@ -2448,6 +2600,8 @@ static void dm_mc02_machine_reset(void *opaque)
         .opaque = s,
     };
 
+    dm_mc02_iwdg_reset(&s->iwdg1);
+    dm_mc02_wwdg_reset(&s->wwdg1);
     /* GPIO/CS and sensor resets may notify observers. Invalidate the old
      * session's inputs before any of those callbacks can resume delivery. */
     dm_mc02_cosim_link_clear_inputs(&s->cosim);
@@ -2806,31 +2960,35 @@ static void dm_mc02_get_board_state(Object *obj, Visitor *v,
     }
     qdict_put(state, "gpio", gpio);
 
-    /* Reuse the existing board waveform observation without touching its
-     * telemetry cache, timers, DMA cursor, IRQs or guest memory. */
-    decoded = dm_mc02_ws2812_decode(s, &rgb, &brightness);
-    if (!decoded) {
-        rgb = dm_mc02_board_pin_high(s, devices->led) ? 0xffffff : 0;
-        brightness = rgb ? 255 : 0;
+    if (dm_mc02_board_pin_valid(s, devices->led)) {
+        /* Reuse the existing board waveform observation without touching its
+         * telemetry cache, timers, DMA cursor, IRQs or guest memory. */
+        decoded = dm_mc02_ws2812_decode(s, &rgb, &brightness);
+        if (!decoded) {
+            rgb = dm_mc02_board_pin_high(s, devices->led) ? 0xffffff : 0;
+            brightness = rgb ? 255 : 0;
+        }
+        led = qdict_new();
+        snprintf(pin, sizeof(pin), "%c%u", 'A' + devices->led.bank,
+                 devices->led.pin);
+        qdict_put_str(led, "pin", pin);
+        qdict_put_int(led, "rgb", rgb);
+        qdict_put_int(led, "brightness", brightness);
+        qdict_put_str(led, "source", decoded ? "ws2812-dma" : "gpio-latch");
+        qdict_put(state, "led", led);
     }
-    led = qdict_new();
-    snprintf(pin, sizeof(pin), "%c%u", 'A' + devices->led.bank,
-             devices->led.pin);
-    qdict_put_str(led, "pin", pin);
-    qdict_put_int(led, "rgb", rgb);
-    qdict_put_int(led, "brightness", brightness);
-    qdict_put_str(led, "source", decoded ? "ws2812-dma" : "gpio-latch");
-    qdict_put(state, "led", led);
 
-    key = qdict_new();
-    snprintf(pin, sizeof(pin), "%c%u", 'A' + devices->user_key.bank,
-             devices->user_key.pin);
-    qdict_put_str(key, "pin", pin);
-    qdict_put_bool(key, "pressed", s->user_key_pressed);
-    qdict_put_int(key, "level",
-                  (dm_mc02_gpio_sample(&s->gpio_exti.gpio[devices->user_key.bank])
-                   >> devices->user_key.pin) & 1);
-    qdict_put(state, "key", key);
+    if (dm_mc02_board_pin_valid(s, devices->user_key)) {
+        key = qdict_new();
+        snprintf(pin, sizeof(pin), "%c%u", 'A' + devices->user_key.bank,
+                 devices->user_key.pin);
+        qdict_put_str(key, "pin", pin);
+        qdict_put_bool(key, "pressed", s->user_key_pressed);
+        qdict_put_int(key, "level",
+                      (dm_mc02_gpio_sample(&s->gpio_exti.gpio[devices->user_key.bank])
+                       >> devices->user_key.pin) & 1);
+        qdict_put(state, "key", key);
+    }
 
     result = QOBJECT(state);
     visit_type_any(v, name, &result, errp);
@@ -2932,13 +3090,17 @@ static void dm_mc02_init(MachineState *machine)
     if (!dm_mc02_board_validate(board, &error_fatal)) {
         return;
     }
+    if (s->imu_stationary && !board->devices.bmi_spi_controller) {
+        error_report("%s has no BMI088", board->name);
+        exit(EXIT_FAILURE);
+    }
     s->board = board;
     s->board_profile_locked = true;
-    if (!s->canbus) {
+    if (board->fdcan_count && !s->canbus[0]) {
         Object *canbus = object_new(TYPE_CAN_BUS);
 
         object_property_add_child(OBJECT(machine), "canbus-internal", canbus);
-        s->canbus = CAN_BUS(canbus);
+        s->canbus[0] = CAN_BUS(canbus);
         object_unref(canbus);
     }
     dm_mc02_trigger_bus_init(&s->trigger_bus);
@@ -3028,10 +3190,12 @@ static void dm_mc02_init(MachineState *machine)
             &s->timer_event_context[i]);
         s->initialized_timer_count++;
     }
-    dm_mc02_tim2_set_update_callback(
-        &s->tim_aux[board->devices.tim8_index], dm_mc02_tim8_update, s);
-    dm_mc02_tim2_set_compare_callback(
-        &s->tim_aux[board->devices.tim8_index], dm_mc02_tim8_compare, s);
+    if (board->devices.tim8_index < s->initialized_timer_count) {
+        DmMc02Tim2 *tim8 = &s->tim_aux[board->devices.tim8_index];
+
+        dm_mc02_tim2_set_update_callback(tim8, dm_mc02_tim8_update, s);
+        dm_mc02_tim2_set_compare_callback(tim8, dm_mc02_tim8_compare, s);
+    }
 
     dm_mc02_syscfg_init(&s->gpio_exti.syscfg, OBJECT(machine));
     dm_mc02_syscfg_set_changed(&s->gpio_exti.syscfg,
@@ -3088,8 +3252,10 @@ static void dm_mc02_init(MachineState *machine)
                                 &error_fatal)) {
             return;
         }
-        dm_mc02_fdcan_set_canbus(&s->fdcan[i], s->canbus);
-        dm_mc02_fdcan_set_host_ack(&s->fdcan[i], s->fdcan_host_ack);
+        /* Unspecified ports share the original bus for loopback fixtures. */
+        dm_mc02_fdcan_set_canbus(&s->fdcan[i],
+                                 s->canbus[i] ? s->canbus[i] : s->canbus[0]);
+        dm_mc02_fdcan_set_host_ack(&s->fdcan[i], s->port_host_ack[i]);
         memory_region_add_subregion(system_memory, route->base,
                                     &s->fdcan[i].iomem);
         s->initialized_fdcan_count++;
@@ -3164,9 +3330,7 @@ static void dm_mc02_init(MachineState *machine)
     memory_region_add_subregion(system_memory, soc->dmamux2_base,
                                 &s->dma_subsystem.dmamux[1].iomem);
 
-    /* ADC1 uses DMAMUX1 request 9 on the board.  The firmware selects the
-     * concrete DMA1 stream and DMAMUX channel; the ADC only supplies the
-     * request and its fixed data-register endpoint. */
+    s->dma_subsystem.dmamux[0].controllers = s->dma_subsystem.dma;
     dm_mc02_adc_set_dma(&s->adc[0], &s->dma_subsystem.dma[0],
                         &s->dma_subsystem.dmamux[0],
                         board->adc1_request, board->adc1_dr);
@@ -3184,26 +3348,19 @@ static void dm_mc02_init(MachineState *machine)
     dm_mc02_power_set_vin_mv(&s->power, s->vin_mv);
     dm_mc02_set_electrical_power(OBJECT(s), s->electrical_power, NULL);
 
-    /* Fixed STM32H723 UART DMA routing used by the board firmware.  Keep the
-     * request IDs and stream choices explicit here so a peripheral request
-     * cannot accidentally match another UART's stream. */
+    /* UARTs carry their request ID and endpoint address. DMA and DMAMUX
+     * channel contents select the stream dynamically. */
     for (unsigned i = 0; i < board->uart_count; ++i) {
         const DmMc02BoardUartRoute *route = &board->uarts[i];
-        DmMc02Dma *rx_dma = route->rx_dma2 ?
-                            &s->dma_subsystem.dma[1] :
-                            &s->dma_subsystem.dma[0];
-        DmMc02Dma *tx_dma = route->tx_dma2 ?
-                            &s->dma_subsystem.dma[1] :
-                            &s->dma_subsystem.dma[0];
 
         if (route->has_rx) {
-            dm_mc02_uart_set_dma_rx(&s->uart[i], rx_dma,
+            dm_mc02_uart_set_dma_rx(&s->uart[i], &s->dma_subsystem.dma[0],
                                     &s->dma_subsystem.dmamux[0],
                                     route->rx_request,
                                     route->base + DM_MC02_USART_RDR);
         }
         if (route->has_tx) {
-            dm_mc02_uart_set_dma_tx(&s->uart[i], tx_dma,
+            dm_mc02_uart_set_dma_tx(&s->uart[i], &s->dma_subsystem.dma[0],
                                     &s->dma_subsystem.dmamux[0],
                                     route->tx_request,
                                     route->base + DM_MC02_USART_TDR);
@@ -3212,10 +3369,11 @@ static void dm_mc02_init(MachineState *machine)
     dm_mc02_dma_set_dmamux_channel_offset(&s->dma_subsystem.dma[0], 0);
     dm_mc02_dma_set_dmamux_channel_offset(&s->dma_subsystem.dma[1], 8);
     dm_mc02_dma_set_stream_enabled_callback(&s->dma_subsystem.dma[0],
+                                             &s->dma_subsystem.dmamux[0],
                                              dm_mc02_dma_stream_enabled, s);
     dm_mc02_dma_set_stream_enabled_callback(&s->dma_subsystem.dma[1],
-                                             dm_mc02_uart_dma2_stream_enabled,
-                                             s);
+                                             &s->dma_subsystem.dmamux[0],
+                                             dm_mc02_dma_stream_enabled, s);
 
     dm_mc02_dbgmcu_init(&s->dbgmcu, OBJECT(machine));
     memory_region_add_subregion(system_memory, soc->dbgmcu_base,
@@ -3255,27 +3413,25 @@ static void dm_mc02_init(MachineState *machine)
     dm_mc02_bmi088_set_rng(
         &s->bmi_spi_link.accel, s->imu_seed ^ UINT32_C(0x243f6a88));
     dm_mc02_spi_init(&s->bmi_spi_link.spi, OBJECT(machine), "dm-mc02.spi2",
-                     true);
-    dm_mc02_spi_set_dma_channels(
-        &s->bmi_spi_link.spi,
-        &(DmMc02SpiDmaChannel) {
-            .dma = board->devices.bmi_spi_tx_dma == 0 ?
-                   &s->dma_subsystem.dma[0] :
-                   &s->dma_subsystem.dma[1],
-            .dmamux = &s->dma_subsystem.dmamux[0],
-            .stream = board->devices.bmi_spi_tx_stream,
-            .request_id = board->devices.bmi_spi_tx_request,
-            .peripheral_addr = board->soc->spi2_base + DM_MC02_SPI_TXDR,
-        },
-        &(DmMc02SpiDmaChannel) {
-            .dma = board->devices.bmi_spi_rx_dma == 0 ?
-                   &s->dma_subsystem.dma[0] :
-                   &s->dma_subsystem.dma[1],
-            .dmamux = &s->dma_subsystem.dmamux[0],
-            .stream = board->devices.bmi_spi_rx_stream,
-            .request_id = board->devices.bmi_spi_rx_request,
-            .peripheral_addr = board->soc->spi2_base + DM_MC02_SPI_RXDR,
-        });
+                     board->devices.bmi_spi_controller != 0);
+    if (board->devices.bmi_spi_controller) {
+        DmMc02Dma *dma = &s->dma_subsystem.dma[0];
+
+        dm_mc02_spi_set_dma_channels(
+            &s->bmi_spi_link.spi,
+            &(DmMc02SpiDmaChannel) {
+                .dma = dma,
+                .dmamux = &s->dma_subsystem.dmamux[0],
+                .request_id = 40,
+                .peripheral_addr = board->soc->spi2_base + DM_MC02_SPI_TXDR,
+            },
+            &(DmMc02SpiDmaChannel) {
+                .dma = dma,
+                .dmamux = &s->dma_subsystem.dmamux[0],
+                .request_id = 39,
+                .peripheral_addr = board->soc->spi2_base + DM_MC02_SPI_RXDR,
+            });
+    }
     dm_mc02_spi_set_dma_endpoint(&s->bmi_spi_link.spi,
                                   s->spi_dma_endpoint);
     memory_region_add_subregion(system_memory, soc->spi2_base,
@@ -3339,6 +3495,7 @@ static void dm_mc02_init(MachineState *machine)
     qdev_prop_set_string(armv7m, "cpu-type", soc->cpu_type);
     qdev_prop_set_uint32(armv7m, "init-nsvtor", soc->flash_base);
     qdev_prop_set_bit(armv7m, "enable-bitband", false);
+    qdev_prop_set_bit(armv7m, "enable-dwt-cyccnt", true);
     qdev_connect_clock_in(armv7m, "cpuclk", s->sysclk);
     qdev_connect_clock_in(armv7m, "refclk", s->refclk);
     object_property_set_link(OBJECT(armv7m), "memory",
@@ -3412,6 +3569,7 @@ static void dm_mc02_init(MachineState *machine)
         board, OBJECT(machine), armv7m, &s->gpio_exti.exti, &s->adc[0],
         &s->adc[1],
         &s->adc_irq_or, &s->tim2, s->tim_aux, s->fdcan, s->uart, &s->rng,
+        &s->spi1_state, &s->bmi_spi_link.spi,
         &s->dma_subsystem.dma[0], &s->dma_subsystem.dma[1],
         &s->usb_hs, &s->wwdg1, &error_fatal);
 
@@ -3428,16 +3586,23 @@ static void dm_mc02_init(MachineState *machine)
     dm_mc02_apply_mcu_power_state(s);
     dm_mc02_flash_set_program_enabled(&s->flash_regs, false);
 
-    /* serial_hd(0) is optional.  With no -serial chardev, the legacy
-     * dm-mc02 machine and its SPI2/BMI088 path are unchanged. */
-    dm_mc02_cosim_link_init(&s->cosim, serial_hd(0), dm_mc02_cosim_imu,
+    bool has_imu = board->devices.bmi_spi_controller != 0;
+    bool external_imu = has_imu && !s->imu_stationary;
+
+    dm_mc02_cosim_link_init(&s->cosim, serial_hd(0),
+                            external_imu ? dm_mc02_cosim_imu : NULL,
                             dm_mc02_cosim_telemetry, s, &error_fatal);
-    dm_mc02_cosim_link_set_imu_retained_handler(&s->cosim,
-                                               dm_mc02_bmi088_retained);
-    dm_mc02_bmi088_set_source_callback(&s->bmi_spi_link.accel,
-                                       dm_mc02_bmi088_source_changed, s);
-    dm_mc02_bmi088_set_source_callback(&s->bmi_spi_link.gyro,
-                                       dm_mc02_bmi088_source_changed, s);
+    if (has_imu) {
+        s->imu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dm_mc02_imu_tick, s);
+        dm_mc02_bmi088_set_irq_callback(&s->bmi_spi_link.accel, dm_mc02_bmi_irq, s);
+        dm_mc02_bmi088_set_irq_callback(&s->bmi_spi_link.gyro, dm_mc02_bmi_irq, s);
+        dm_mc02_cosim_link_set_imu_retained_handler(&s->cosim,
+                                                   dm_mc02_bmi088_retained);
+        dm_mc02_bmi088_set_source_callback(&s->bmi_spi_link.accel,
+                                           dm_mc02_bmi088_source_changed, s);
+        dm_mc02_bmi088_set_source_callback(&s->bmi_spi_link.gyro,
+                                           dm_mc02_bmi088_source_changed, s);
+    }
     dm_mc02_cosim_link_set_adc_handler(&s->cosim, dm_mc02_cosim_adc);
     dm_mc02_cosim_link_set_adc_pin_voltage_handler(
         &s->cosim, dm_mc02_cosim_adc_pin_voltage);
@@ -3473,10 +3638,10 @@ static void dm_mc02_finalize(Object *obj)
     }
     dm_mc02_spi_cleanup(&s->bmi_spi_link.spi);
     dm_mc02_spi_cleanup(&s->spi1_state);
-    timer_free(s->iwdg1.timeout_timer);
-    timer_free(s->iwdg1.update_timer);
-    timer_free(s->wwdg1.timer);
+    dm_mc02_iwdg_cleanup(&s->iwdg1);
+    dm_mc02_wwdg_cleanup(&s->wwdg1);
     timer_free(s->ws2812_timer);
+    timer_free(s->imu_timer);
     timer_free(s->tim2.update_timer);
     timer_free(s->tim2.compare_timer);
     for (size_t i = 0; i < s->initialized_timer_count; ++i) {
@@ -3498,6 +3663,11 @@ static void dm_mc02_finalize(Object *obj)
 static void dm_mc02_machine_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+#ifdef CONFIG_WIN32
+    static GlobalProperty windows_tcg_defaults[] = {
+        { ACCEL_CLASS_NAME("tcg"), "tb-size", "64" },
+    };
+#endif
     static const char * const valid_cpu_types[] = {
         ARM_CPU_TYPE_NAME("cortex-m7"),
         NULL
@@ -3511,6 +3681,15 @@ static void dm_mc02_machine_class_init(ObjectClass *oc, void *data)
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_size = 0;
     mc->max_cpus = 1;
+#ifdef CONFIG_WIN32
+    /*
+     * Bound the committed Windows JIT cache for this small MCU instead of
+     * using the generic 1 GiB system-emulation default. Explicit -accel
+     * properties are applied after these machine defaults.
+     */
+    compat_props_add(mc->compat_props, windows_tcg_defaults,
+                     G_N_ELEMENTS(windows_tcg_defaults));
+#endif
 }
 
 static const TypeInfo dm_mc02_machine_type = {

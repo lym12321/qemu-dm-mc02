@@ -22,6 +22,7 @@ typedef struct DmMc02Bmi088ReadEvent {
 } DmMc02Bmi088ReadEvent;
 
 typedef void (*DmMc02Bmi088SourceFn)(void *opaque);
+typedef void (*DmMc02Bmi088IrqFn)(void *opaque, unsigned pin, bool level);
 
 typedef struct DmMc02Bmi088 {
     uint8_t regs[256];
@@ -43,6 +44,9 @@ typedef struct DmMc02Bmi088 {
     uint64_t gyro_drdy_clear_time_ns;
     DmMc02Bmi088SourceFn source_changed;
     void *source_opaque;
+    DmMc02Bmi088IrqFn irq;
+    void *irq_opaque;
+    uint8_t irq_levels;
 } DmMc02Bmi088;
 
 void dm_mc02_bmi088_init(DmMc02Bmi088 *bmi, bool accel);
@@ -50,6 +54,15 @@ void dm_mc02_bmi088_reset(DmMc02Bmi088 *bmi);
 
 bool dm_mc02_bmi088_is_accel(const DmMc02Bmi088 *bmi);
 bool dm_mc02_bmi088_is_powered(const DmMc02Bmi088 *bmi);
+
+/* Physical INT1/2 (accel) or INT3/4 (gyro) levels, including initial levels. */
+void dm_mc02_bmi088_set_irq_callback(DmMc02Bmi088 *bmi,
+                                      DmMc02Bmi088IrqFn callback,
+                                      void *opaque);
+/* Zero when no DRDY output needs autonomous sampling. */
+uint64_t dm_mc02_bmi088_drdy_period_ns(const DmMc02Bmi088 *bmi);
+/* Schedule at gyro_drdy_clear_time_ns on the board's virtual clock. */
+void dm_mc02_bmi088_expire_drdy(DmMc02Bmi088 *bmi, uint64_t now_ns);
 
 /* A nonzero source remains available as current raw data or a tagged FIFO
  * frame that can complete. Runtime observer wiring is not component state;

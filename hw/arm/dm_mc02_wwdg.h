@@ -52,7 +52,8 @@ typedef struct DmMc02Wwdg {
 } DmMc02Wwdg;
 
 void dm_mc02_wwdg_init(DmMc02Wwdg *state, Object *owner, uint64_t clock_hz);
-void dm_mc02_wwdg_reset(void *opaque);
+void dm_mc02_wwdg_reset(DmMc02Wwdg *state);
+void dm_mc02_wwdg_cleanup(DmMc02Wwdg *state);
 void dm_mc02_wwdg_set_irq(DmMc02Wwdg *state, qemu_irq irq);
 void dm_mc02_wwdg_set_clock_hz(DmMc02Wwdg *state, uint64_t clock_hz);
 void dm_mc02_wwdg_set_reset_callback(

@@ -1,5 +1,6 @@
 /* Minimal STM32H723 EXTI model with the line 0..15 edge/pending path. */
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "hw/arm/dm_mc02_exti.h"
 
 #define EXTI_RTSR1  0x00
@@ -73,36 +74,36 @@ static void dm_mc02_exti_write(void *opaque, hwaddr offset, uint64_t value,
                                unsigned size)
 {
     DmMc02Exti *s = opaque;
+    hwaddr reg = offset & ~(hwaddr)3;
 
-    if (size == sizeof(uint32_t) && offset == EXTI_SWIER1) {
-        exti_store(s, EXTI_SWIER1, value);
-        exti_store(s, EXTI_PR1, exti_load(s, EXTI_PR1) | (uint32_t)value);
-        for (unsigned group = 0; group < ARRAY_SIZE(s->irq); ++group) {
-            exti_update_irq(s, group, false);
-        }
-        return;
-    }
-    if (size == sizeof(uint32_t) && offset == EXTI_PR1) {
-        /* EXTI pending bits are cleared by writing one. */
-        exti_store(s, EXTI_PR1, exti_load(s, EXTI_PR1) & ~(uint32_t)value);
-        for (unsigned group = 0; group < ARRAY_SIZE(s->irq); ++group) {
-            exti_update_irq(s, group, false);
-        }
-        return;
-    }
+    unsigned shift = (offset & 3) * 8;
+    uint32_t bits = value << shift;
+    uint32_t pending = exti_load(s, EXTI_PR1);
 
-    if (size > sizeof(uint32_t) || offset >= DM_MC02_EXTI_REGION_SIZE ||
-        size > DM_MC02_EXTI_REGION_SIZE - offset) {
+    if (reg >= DM_MC02_EXTI_REGION_SIZE || size > 4 - (offset & 3)) {
         return;
     }
-    for (unsigned i = 0; i < size; ++i) {
-        s->regs[offset + i] = value >> (i * 8);
-    }
-    if (offset < EXTI_C1IMR1 + sizeof(uint32_t) &&
-        offset + size > EXTI_C1IMR1) {
-        for (unsigned group = 0; group < ARRAY_SIZE(s->irq); ++group) {
-            exti_update_irq(s, group, false);
+    if (reg == EXTI_SWIER1) {
+        /* H723 SWIER pulses the enabled trigger and reads back zero. */
+        pending |= bits & exti_load(s, EXTI_C1IMR1) &
+                   (exti_load(s, EXTI_RTSR1) | exti_load(s, EXTI_FTSR1));
+    } else if (reg == EXTI_PR1) {
+        pending &= ~bits;
+    } else {
+        uint32_t old = exti_load(s, reg);
+        uint32_t next = deposit32(old, shift, size * 8, value);
+
+        exti_store(s, reg, next);
+        if (reg == EXTI_RTSR1 || reg == EXTI_FTSR1) {
+            /* RM0468 20.6.20: changing edge sensitivity clears PR. */
+            pending &= ~(old ^ next);
+        } else if (reg != EXTI_C1IMR1) {
+            return;
         }
+    }
+    exti_store(s, EXTI_PR1, pending);
+    for (unsigned group = 0; group < ARRAY_SIZE(s->irq); ++group) {
+        exti_update_irq(s, group, false);
     }
 }
 
@@ -125,6 +126,7 @@ void dm_mc02_exti_reset(DmMc02Exti *state)
 {
     if (state) {
         memset(state->regs, 0, sizeof(state->regs));
+        exti_store(state, EXTI_C1IMR1, 0xffc00000);
         state->line_level = 0;
         for (unsigned group = 0; group < ARRAY_SIZE(state->irq); ++group) {
             state->irq_level[group] = false;
@@ -211,8 +213,8 @@ void dm_mc02_exti_set_line(DmMc02Exti *state, unsigned line, bool level)
     /* Update the sampled level before asserting the IRQ.  qemu_set_irq() can
      * synchronously re-enter the guest and its handler may remap the EXTI
      * source before this function returns. */
-    if ((!old && level && (exti_load(state, EXTI_RTSR1) & bit)) ||
-        (old && !level && (exti_load(state, EXTI_FTSR1) & bit))) {
+    if (exti_load(state, EXTI_C1IMR1) & bit &
+        exti_load(state, level ? EXTI_RTSR1 : EXTI_FTSR1)) {
         exti_store(state, EXTI_PR1, exti_load(state, EXTI_PR1) | bit);
         exti_update_irq(state, exti_group(line), false);
     }

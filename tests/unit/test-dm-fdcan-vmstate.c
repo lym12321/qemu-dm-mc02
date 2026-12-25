@@ -14,6 +14,7 @@
 #include "io/channel-file.h"
 #include "sysemu/cpu-timers.h"
 #include "sysemu/sysemu.h"
+#include "dm-vmstate-file.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -24,13 +25,18 @@
 #define FDCAN_ILE  0x05c
 #define FDCAN_RXF0C 0x0a0
 #define FDCAN_RXF0S 0x0a4
+#define FDCAN_IR_RF0F (1u << 2)
 #define FDCAN_RXF1C 0x0b0
 #define FDCAN_TXBC  0x0c0
 #define FDCAN_PSR   0x044
 #define FDCAN_CCCR  0x018
+#define FDCAN_CCCR_DAR (1u << 6)
 #define FDCAN_TXESC 0x0c8
 #define FDCAN_TXBAR 0x0d0
+#define FDCAN_TXBCR 0x0d4
 #define FDCAN_TXBTO 0x0d8
+#define FDCAN_TXBCF 0x0dc
+#define FDCAN_TXBRP 0x0cc
 
 static int temp_fd;
 static int64_t test_clock_ns;
@@ -54,7 +60,7 @@ typedef struct TxCaptureSource {
 
 typedef struct TxCaptureChardev {
     Chardev parent_obj;
-    int results[4];
+    int results[8];
     unsigned result_count;
     bool writable;
     bool close_on_failure;
@@ -63,9 +69,9 @@ typedef struct TxCaptureChardev {
     unsigned watch_created;
     GSource *watch_source;
     unsigned calls;
-    WriteAttempt attempts[32];
+    WriteAttempt attempts[33];
     unsigned accepted_length;
-    uint8_t accepted[16 * 84];
+    uint8_t accepted[17 * 84];
 } TxCaptureChardev;
 
 static gboolean capture_source_dispatch(GSource *source, GSourceFunc callback,
@@ -228,6 +234,7 @@ static void test_tx_shortwrite_retry(void)
     TxCaptureChardev *capture = init_tx_fixture(&fdcan, ram, results,
                                                G_N_ELEMENTS(results));
 
+
     fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
     g_assert_cmpuint(capture->calls, ==, 1);
     assert_attempt(capture, 0, expected_wire, 84);
@@ -268,6 +275,122 @@ static void test_tx_shortwrite_retry(void)
     g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
     g_assert_cmpuint(capture->calls, ==, 4);
     g_assert_cmpuint(capture->accepted_length, ==, 84);
+    cleanup_tx_fixture(&fdcan, capture);
+}
+
+static void test_tx_controller_pending_cancel_and_timing(void)
+{
+    const int results[] = { 84, 84, 84 };
+    uint8_t ram[16];
+    DmMc02Fdcan fdcan;
+    TxCaptureChardev *capture = init_tx_fixture(&fdcan, ram, results,
+                                               G_N_ELEMENTS(results));
+
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, 0x01c, 1, 4);
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBTO, 4), ==, 0);
+    g_assert_cmpuint(capture->calls, ==, 0);
+    g_assert_true(timer_pending(fdcan.tx_ctrl_timer));
+
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBCR, 1, 4);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBCF, 4), ==, 1);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
+    test_clock_ns += 1000000;
+    g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(capture->calls, ==, 0);
+
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBTO, 4), ==, 0);
+    test_clock_ns += 1000000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBTO, 4), ==, 1);
+    g_assert_cmpuint(capture->calls, ==, 1);
+
+    ram[8] = 0x55;
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
+    g_assert_cmpuint(capture->calls, ==, 1);
+    test_clock_ns += 1000000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(capture->calls, ==, 2);
+    g_assert_cmphex(capture->attempts[1].bytes[20], ==, 0x55);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
+    cleanup_tx_fixture(&fdcan, capture);
+}
+
+static void test_tx_staggered_deadlines(void)
+{
+    const int results[] = { 84, 84 };
+    uint8_t ram[32];
+    DmMc02Fdcan fdcan;
+    TxCaptureChardev *capture = init_tx_fixture(&fdcan, ram, results,
+                                               G_N_ELEMENTS(results));
+
+    memcpy(ram + 16, tx_element, 16);
+    fdcan.msg_ram_size = sizeof(ram);
+    fdcan.iomem.ops->write(&fdcan, FDCAN_TXBC, 2u << 24, 4);
+    fdcan.iomem.ops->write(&fdcan, 0x01c, 1, 4);
+    fdcan.iomem.ops->write(&fdcan, FDCAN_TXBAR, 1, 4);
+    test_clock_ns += 500000;
+    fdcan.iomem.ops->write(&fdcan, FDCAN_TXBAR, 2, 4);
+    g_assert_cmpuint(capture->calls, ==, 0);
+    g_assert_true(dm_mc02_fdcan_state_valid(&fdcan));
+    test_clock_ns += 500000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, 2);
+    g_assert_cmpuint(capture->calls, ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 1);
+    test_clock_ns += 500000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 3);
+    g_assert_cmpuint(capture->calls, ==, 2);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
+    fdcan.iomem.ops->write(&fdcan, FDCAN_CCCR, FDCAN_CCCR_DAR, 4);
+    g_assert_true(dm_mc02_fdcan_state_valid(&fdcan));
+    cleanup_tx_fixture(&fdcan, capture);
+}
+
+static void test_tx_auto_retry_is_timed_and_bounded_by_cancel(void)
+{
+    const int results[] = { 84 };
+    uint8_t ram[16];
+    DmMc02Fdcan fdcan;
+    TxCaptureChardev *capture = init_tx_fixture(&fdcan, ram, results,
+                                               G_N_ELEMENTS(results));
+
+    dm_mc02_fdcan_set_host_ack(&fdcan, false);
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBTO, 4), ==, 0);
+    g_assert_cmpuint(fdcan.tx_no_ack, ==, 1);
+    g_assert_true(timer_pending(fdcan.tx_ctrl_timer));
+    g_assert_cmpuint(capture->calls, ==, 1);
+
+    test_clock_ns += 1000000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(fdcan.tx_no_ack, ==, 2);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 1);
+    g_assert_cmpuint(capture->calls, ==, 1);
+
+    fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBCR, 1, 4);
+    test_clock_ns += 3000000;
+    g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(fdcan.tx_no_ack, ==, 2);
+    g_assert_cmpuint(capture->calls, ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(fdcan.iomem.opaque,
+                                         FDCAN_TXBRP, 4), ==, 0);
     cleanup_tx_fixture(&fdcan, capture);
 }
 
@@ -465,8 +588,11 @@ static void test_tx_writable_source_terminal_cancel(void)
     }
 }
 
-static void test_tx_bounded_queue_newest_drop(void)
+static void test_tx_bounded_queue(gconstpointer data)
 {
+    bool retry = GPOINTER_TO_INT(data);
+    unsigned calls = retry ? 33 : 32;
+    unsigned frames = retry ? 17 : 16;
     const int results[] = { 17 };
     uint8_t ram[16];
     uint8_t expected[84];
@@ -475,6 +601,9 @@ static void test_tx_bounded_queue_newest_drop(void)
     TxCaptureChardev *capture = init_tx_fixture(&fdcan, ram, results,
                                                G_N_ELEMENTS(results));
 
+    if (!retry) {
+        fdcan.iomem.ops->write(&fdcan, FDCAN_CCCR, FDCAN_CCCR_DAR, 4);
+    }
     for (unsigned tag = 0; tag < 17; ++tag) {
         ram[8] = tag;
         fdcan.iomem.ops->write(fdcan.iomem.opaque, FDCAN_TXBAR, 1, 4);
@@ -492,6 +621,9 @@ static void test_tx_bounded_queue_newest_drop(void)
     g_assert_true(dm_mc02_fdcan_get_tx_state(&fdcan, &tx_state));
     g_assert_cmpuint(tx_state.pending_frames, ==, 16);
     g_assert_cmpuint(tx_state.pending_bytes, ==, 1327);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, retry);
+    g_assert_cmpint(timer_pending(fdcan.tx_ctrl_timer), ==, retry);
     g_assert_cmpuint(tx_state.tx_dropped, ==, 1);
     g_assert_cmpuint(tx_state.tx_short_writes, ==, 1);
     g_assert_true(timer_pending(fdcan.tx_timer));
@@ -505,11 +637,14 @@ static void test_tx_bounded_queue_newest_drop(void)
 
     test_clock_ns = 1001000;
     g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
-    g_assert_cmpuint(capture->calls, ==, 32);
+    g_assert_cmpuint(capture->calls, ==, calls);
     assert_attempt(capture, 16, expected_wire + 17, 67);
-    g_assert_cmpuint(capture->accepted_length, ==, 16 * 84);
-    for (unsigned tag = 0; tag < 16; ++tag) {
+    g_assert_cmpuint(capture->accepted_length, ==, frames * 84);
+    for (unsigned tag = 0; tag < frames; ++tag) {
         memcpy(expected, expected_wire, sizeof(expected));
+        if (tag == 16) {
+            stq_le_p(expected + 12, 1001000);
+        }
         expected[20] = tag; /* Independent wire payload byte zero. */
         g_assert_cmpmem(capture->accepted + tag * 84, 84, expected, 84);
         if (tag) {
@@ -525,10 +660,14 @@ static void test_tx_bounded_queue_newest_drop(void)
     g_assert_cmpuint(tx_state.tx_short_writes, ==, 1);
     g_assert_cmpuint(fdcan.tx_next_ns, ==, 0);
     g_assert_false(timer_pending(fdcan.tx_timer));
+    g_assert_cmpuint(fdcan.tx_no_ack, ==, 1);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, retry);
     test_clock_ns = 2001000;
     g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
-    g_assert_cmpuint(capture->calls, ==, 32);
-    g_assert_cmpuint(capture->accepted_length, ==, 16 * 84);
+    g_assert_cmpuint(capture->calls, ==, calls);
+    g_assert_cmpuint(capture->accepted_length, ==, frames * 84);
     cleanup_tx_fixture(&fdcan, capture);
 }
 
@@ -584,8 +723,8 @@ static void test_tx_disconnect_drops_old_session(void)
     g_assert_cmpuint(fdcan.tx_dropped, ==, 0);
     g_assert_true(timer_pending(fdcan.tx_timer));
     g_assert_cmpuint(fdcan.tx_next_ns, ==, 1001000);
-    g_assert_cmpuint(fdcan.iomem.ops->read(fdcan.iomem.opaque,
-                                          FDCAN_TXBTO, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 1);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
 
     /* Delayed native CLOSED is the boundary, not the blocked write itself. */
     qemu_chr_be_event(CHARDEV(capture), CHR_EVENT_CLOSED);
@@ -602,14 +741,17 @@ static void test_tx_disconnect_drops_old_session(void)
     g_assert_cmpuint(capture->calls, ==, 2);
     g_assert_cmpuint(capture->accepted_length, ==, 17);
     g_assert_cmpmem(capture->accepted, 17, expected_wire, 17);
-    g_assert_cmpuint(fdcan.iomem.ops->read(fdcan.iomem.opaque,
-                                          FDCAN_TXBTO, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 1);
 
     qemu_chr_be_event(CHARDEV(capture), CHR_EVENT_CLOSED);
     g_assert_cmpuint(fdcan.tx_queue_count, ==, 0);
     g_assert_cmpuint(fdcan.tx_dropped, ==, 2);
     g_assert_cmpuint(fdcan.tx_next_ns, ==, 0);
     g_assert_false(timer_pending(fdcan.tx_timer));
+
+    /* Offset the new request so the two retry deadlines are distinct. */
+    test_clock_ns = 501000;
+    g_assert_false(qemu_clock_has_timers(QEMU_CLOCK_VIRTUAL));
 
     /* Existing bounded admission while closed retains a fresh whole record. */
     ram[8] = 0x55;
@@ -621,12 +763,14 @@ static void test_tx_disconnect_drops_old_session(void)
     g_assert_false(timer_pending(fdcan.tx_timer));
     g_assert_cmpuint(capture->calls, ==, 2);
     g_assert_cmpuint(capture->accepted_length, ==, 17);
-    g_assert_cmpuint(fdcan.iomem.ops->read(fdcan.iomem.opaque,
-                                          FDCAN_TXBTO, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, 1);
+    g_assert_true(timer_pending(fdcan.tx_ctrl_timer));
 
     capture->writable = true;
     qemu_chr_be_event(CHARDEV(capture), CHR_EVENT_OPENED);
     memcpy(fresh, expected_wire, sizeof(fresh));
+    stq_le_p(fresh + 12, 501000);
     fresh[20] = 0x55; /* Independent wire payload byte zero. */
     g_assert_true(qemu_chr_fe_backend_open(&fdcan.chr));
     g_assert_cmpuint(capture->calls, ==, 3);
@@ -641,9 +785,19 @@ static void test_tx_disconnect_drops_old_session(void)
     g_assert_cmpuint(fdcan.tx_next_ns, ==, 0);
     g_assert_false(timer_pending(fdcan.tx_timer));
 
-    /* Advance after OPENED completes; the old retry must stay cancelled. */
+    /* Only the new request awaits ACK. Its record was already delivered. */
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 0);
     test_clock_ns = 1001000;
     g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmpuint(capture->calls, ==, 3);
+    test_clock_ns = 1500999;
+    g_assert_false(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    test_clock_ns = 1501000;
+    g_assert_true(qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL));
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBRP, 4), ==, 0);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_TXBTO, 4), ==, 1);
+    g_assert_false(timer_pending(fdcan.tx_ctrl_timer));
     g_assert_cmpuint(capture->calls, ==, 3);
     g_assert_cmpuint(capture->accepted_length, ==, 17 + 84);
     cleanup_tx_fixture(&fdcan, capture);
@@ -1009,7 +1163,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);
@@ -1147,7 +1301,7 @@ static void test_tx_writable_source_restore_reject(void)
         save_state(&source, description);
         cleanup_tx_fixture(&source, capture);
         if (mode == 1) {
-            g_assert_cmpint(ftruncate(temp_fd, 7), ==, 0);
+            dm_test_truncate(temp_fd, 7);
         }
         capture = init_tx_fixture(&restored, ram, results, 0);
         capture->watch_supported = true;
@@ -1172,7 +1326,7 @@ static void capture_irq(void *opaque, int n, int level)
 
 static void test_tx_state_observation(void)
 {
-    const int results[] = { 17, 0, -1 };
+    const int results[] = { 17, 0, -1, -1, 67, 84 };
     uint8_t ram[16];
     DmMc02Fdcan fdcan, before;
     DmMc02FdcanTxState tx_state;
@@ -1379,7 +1533,8 @@ static void test_rx_completed_fragments(void)
                     sizeof(expected_rx_element));
     g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_RXF0S, 4) & 0x7f,
                     ==, 1);
-    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_IR, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_IR, 4), ==,
+                    1 | FDCAN_IR_RF0F);
     g_assert_cmpint(irq_capture.level, ==, 1);
     g_assert_cmpuint(capture->calls, ==, 0);
     g_assert_cmpint(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ==, 1000);
@@ -1545,7 +1700,8 @@ static void test_rx_native_bus_not_wire(void)
     sender.iomem.ops->write(&sender, FDCAN_TXBAR, 1, 4);
     g_assert_cmpmem(ram, sizeof(ram), expected_rx_element,
                     sizeof(expected_rx_element));
-    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_IR, 4), ==, 1);
+    g_assert_cmphex(fdcan.iomem.ops->read(&fdcan, FDCAN_IR, 4), ==,
+                    1 | FDCAN_IR_RF0F);
     assert_rx_state(&fdcan, 0, 0, 0);
     assert_rx_state(&sender, 0, 0, 0);
     dm_mc02_fdcan_cleanup(&sender);
@@ -1578,6 +1734,9 @@ static void prepare_source(DmMc02Fdcan *state)
     state->rx_buffer_configured = true;
     state->tx_fifo_configured = true;
     state->tx_pending_mask = 3;
+    state->tx_retry_at_ns[0] = 1000000;
+    state->tx_complete_at_ns[1] = 2000000;
+    state->tx_ctrl_deadline_ns = 1000000;
     state->rx_dropped = 17;
     state->tx_dropped = 19;
     state->tx_no_ack = 23;
@@ -1623,6 +1782,15 @@ static void test_round_trip_restores_state_and_irq_projection(void)
     g_assert_cmpuint(restored.rx_fifo_put, ==, source.rx_fifo_put);
     g_assert_cmpuint(restored.rx_fifo1_fill, ==, source.rx_fifo1_fill);
     g_assert_cmpuint(restored.tx_pending_mask, ==, source.tx_pending_mask);
+    g_assert_cmpmem(restored.tx_retry_at_ns, sizeof(restored.tx_retry_at_ns),
+                    source.tx_retry_at_ns, sizeof(source.tx_retry_at_ns));
+    g_assert_cmpmem(restored.tx_complete_at_ns,
+                    sizeof(restored.tx_complete_at_ns),
+                    source.tx_complete_at_ns, sizeof(source.tx_complete_at_ns));
+    g_assert_cmpuint(restored.tx_ctrl_deadline_ns, ==,
+                     source.tx_ctrl_deadline_ns);
+    g_assert_cmpuint(restored.tx_wire_queued_mask, ==,
+                     source.tx_wire_queued_mask);
     g_assert_cmpmem(restored.tx_queue, sizeof(restored.tx_queue),
                     source.tx_queue, sizeof(source.tx_queue));
     g_assert_cmpmem(restored.tx_queue_offset, sizeof(restored.tx_queue_offset),
@@ -1688,7 +1856,7 @@ static void test_rejects_truncated_state_before_irq_sync(void)
 
     prepare_source(&source);
     save_state(&source, dm_mc02_fdcan_vmstate());
-    g_assert_cmpint(ftruncate(temp_fd, 7), ==, 0);
+    dm_test_truncate(temp_fd, 7);
 
     memset(&restored, 0, sizeof(restored));
     restored.irq_level_valid[0] = true;
@@ -1778,6 +1946,12 @@ int main(int argc, char **argv)
     g_test_add_func("/dm-fdcan-vmstate/raw-no-projection",
                     test_raw_description_has_no_runtime_projection);
     g_test_add_func("/dm-fdcan-tx/shortwrite-retry", test_tx_shortwrite_retry);
+    g_test_add_func("/dm-fdcan-tx/controller-pending-cancel-timing",
+                    test_tx_controller_pending_cancel_and_timing);
+    g_test_add_func("/dm-fdcan-tx/staggered-deadlines",
+                    test_tx_staggered_deadlines);
+    g_test_add_func("/dm-fdcan-tx/auto-retry-timed-cancel",
+                    test_tx_auto_retry_is_timed_and_bounded_by_cancel);
     g_test_add_func("/dm-fdcan-tx/state-observation",
                     test_tx_state_observation);
     g_test_add_func("/dm-fdcan-tx/state-geometry", test_tx_state_geometry);
@@ -1804,8 +1978,10 @@ int main(int argc, char **argv)
                     test_tx_writable_source_restore);
     g_test_add_func("/dm-fdcan-tx/writable-source-restore-reject",
                     test_tx_writable_source_restore_reject);
-    g_test_add_func("/dm-fdcan-tx/bounded-queue-newest-drop",
-                    test_tx_bounded_queue_newest_drop);
+    g_test_add_data_func("/dm-fdcan-tx/bounded-queue-newest-drop",
+                         GINT_TO_POINTER(false), test_tx_bounded_queue);
+    g_test_add_data_func("/dm-fdcan-tx/bounded-queue-auto-retry",
+                         GINT_TO_POINTER(true), test_tx_bounded_queue);
     g_test_add_func("/dm-fdcan-tx/disconnect-drops-old-session",
                     test_tx_disconnect_drops_old_session);
     g_test_add_func("/dm-fdcan-tx/disconnect-during-write",

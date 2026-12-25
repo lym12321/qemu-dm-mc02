@@ -6,29 +6,13 @@
 #include "hw/arm/dm_mc02_exti.h"
 #include "hw/arm/dm_mc02_fdcan.h"
 #include "hw/arm/dm_mc02_rng.h"
+#include "hw/arm/dm_mc02_spi.h"
 #include "hw/arm/dm_mc02_usb.h"
 #include "hw/arm/dm_mc02_wwdg.h"
 #include "hw/arm/dm_mc02_tim2.h"
 #include "hw/arm/dm_mc02_uart.h"
 #include "hw/or-irq.h"
 #include "hw/qdev-core.h"
-
-static const DmMc02BoardDmaUartRoute dma1_uart_routes[] = {
-    { 0, 0, false }, /* USART1 RX */
-    { 1, 0, true },  /* USART1 TX */
-    { 5, 3, false }, /* UART5 RX */
-    { 6, 1, false }, /* USART2 RX */
-    { 7, 2, false }, /* USART3 RX */
-};
-
-static const DmMc02BoardDmaUartRoute dma2_uart_routes[] = {
-    { 0, 5, false }, /* USART10 RX */
-    { 1, 1, true },  /* USART2 TX */
-    { 2, 2, true },  /* USART3 TX */
-    { 3, 5, true },  /* USART10 TX */
-    { 4, 4, false }, /* UART7 RX */
-    { 5, 4, true },  /* UART7 TX */
-};
 
 static const DmMc02BoardSpiCsRoute dm_mc02_spi_cs_routes[] = {
     { .controller = 2, .target_index = 0, .pin = { 2, 0 },
@@ -70,13 +54,9 @@ static const DmMc02BoardProfile dm_mc02_profile = {
         .power_out1 = { 2, 14 },
         .power_out2 = { 2, 13 },
         .power_5v = { 2, 15 },
+        .bmi_int = { { 4, 10 }, { DM_MC02_BOARD_PIN_NONE, 0 },
+                     { 4, 12 }, { DM_MC02_BOARD_PIN_NONE, 0 } },
         .bmi_spi_controller = 2,
-        .bmi_spi_tx_dma = 0,
-        .bmi_spi_rx_dma = 0,
-        .bmi_spi_tx_stream = 4,
-        .bmi_spi_rx_stream = 3,
-        .bmi_spi_tx_request = 40,
-        .bmi_spi_rx_request = 39,
         .tim1_index = 0,
         .tim8_index = 2,
         .buzzer_timer_index = 3,
@@ -134,13 +114,13 @@ static const DmMc02BoardProfile dm_mc02_profile = {
         { .name = "dm-mc02.usart2", .base = 0x40004400,
           .kernel_clock_group = DM_MC02_UART_KERNEL_CLOCK_USART234578,
           .serial_slot = 2, .has_rx = true, .has_tx = true,
-          .tx_dma2 = true, .rx_request = 43, .tx_request = 44,
+          .rx_request = 43, .tx_request = 44,
           .rs485 = true, .rs485_gpio_bank = 3, .rs485_gpio_pin = 4,
           .rs485_gpio_af = 7, .irq = 38 },
         { .name = "dm-mc02.usart3", .base = 0x40004800,
           .kernel_clock_group = DM_MC02_UART_KERNEL_CLOCK_USART234578,
           .serial_slot = 3, .has_rx = true, .has_tx = true,
-          .tx_dma2 = true, .rx_request = 45, .tx_request = 46,
+          .rx_request = 45, .tx_request = 46,
           .rs485 = true, .rs485_gpio_bank = 1, .rs485_gpio_pin = 14,
           .rs485_gpio_af = 7, .irq = 39 },
         { .name = "dm-mc02.uart5", .base = 0x40005000,
@@ -149,13 +129,11 @@ static const DmMc02BoardProfile dm_mc02_profile = {
         { .name = "dm-mc02.uart7", .base = 0x40007800,
           .kernel_clock_group = DM_MC02_UART_KERNEL_CLOCK_USART234578,
           .serial_slot = 5, .has_rx = true, .has_tx = true,
-          .rx_dma2 = true, .tx_dma2 = true, .rx_request = 79,
-          .tx_request = 80, .irq = 82 },
+          .rx_request = 79, .tx_request = 80, .irq = 82 },
         { .name = "dm-mc02.usart10", .base = 0x40011c00,
           .kernel_clock_group = DM_MC02_UART_KERNEL_CLOCK_USART16,
           .serial_slot = 6, .has_rx = true, .has_tx = true,
-          .rx_dma2 = true, .tx_dma2 = true, .rx_request = 118,
-          .tx_request = 119, .irq = 156 },
+          .rx_request = 118, .tx_request = 119, .irq = 156 },
     },
     .uart_count = DM_MC02_BOARD_UART_COUNT,
     .fdcans = {
@@ -171,16 +149,14 @@ static const DmMc02BoardProfile dm_mc02_profile = {
     .adc1_request = 9,
     .tim8_ccr1 = 0x40010434,
     .tim8_request = 47,
-    .dma1_uart_routes = dma1_uart_routes,
-    .dma1_uart_route_count = ARRAY_SIZE(dma1_uart_routes),
-    .dma2_uart_routes = dma2_uart_routes,
-    .dma2_uart_route_count = ARRAY_SIZE(dma2_uart_routes),
     .irqs = {
         .exti = { 6, 7, 8, 9, 10, 23, 40 },
         .adc = 18,
         .rng = 80,
         .usb = 77,
         .wwdg = 0,
+        .spi1 = 35,
+        .spi2 = 36,
         .dma1 = { 11, 12, 13, 14, 15, 16, 17, 47 },
         .dma2 = { 56, 57, 58, 59, 60, 68, 69, 70 },
     },
@@ -190,11 +166,6 @@ static const DmMc02BoardProfile dm_mc02_profile = {
  * SoC and reusable peripheral models are not tied to DM-MC02 pin choices.
  * It represents a generic evaluation carrier, not a claim about a specific
  * commercial board. */
-static const DmMc02BoardDmaUartRoute stm32h723_eval_dma1_uart_routes[] = {
-    { 0, 0, false }, /* USART1 RX */
-    { 1, 0, true },  /* USART1 TX */
-};
-
 static const DmMc02BoardProfile stm32h723_eval_profile = {
     .name = "STM32H723-EVAL",
     .soc = &dm_mc02_stm32h723_soc,
@@ -207,13 +178,9 @@ static const DmMc02BoardProfile stm32h723_eval_profile = {
         .power_out1 = { 2, 0 },
         .power_out2 = { 2, 1 },
         .power_5v = { 2, 2 },
+        .bmi_int = { { DM_MC02_BOARD_PIN_NONE, 0 }, { DM_MC02_BOARD_PIN_NONE, 0 },
+                     { DM_MC02_BOARD_PIN_NONE, 0 }, { DM_MC02_BOARD_PIN_NONE, 0 } },
         .bmi_spi_controller = 2,
-        .bmi_spi_tx_dma = 0,
-        .bmi_spi_rx_dma = 0,
-        .bmi_spi_tx_stream = 0,
-        .bmi_spi_rx_stream = 1,
-        .bmi_spi_tx_request = 40,
-        .bmi_spi_rx_request = 39,
         .tim1_index = 0,
         .tim8_index = 2,
         .buzzer_timer_index = 3,
@@ -281,14 +248,14 @@ static const DmMc02BoardProfile stm32h723_eval_profile = {
     .adc1_request = 9,
     .tim8_ccr1 = 0x40010434,
     .tim8_request = 47,
-    .dma1_uart_routes = stm32h723_eval_dma1_uart_routes,
-    .dma1_uart_route_count = ARRAY_SIZE(stm32h723_eval_dma1_uart_routes),
     .irqs = {
         .exti = { 6, 7, 8, 9, 10, 23, 40 },
         .adc = 18,
         .rng = 80,
         .usb = 77,
         .wwdg = 0,
+        .spi1 = 35,
+        .spi2 = 36,
         .dma1 = { 11, 12, 13, 14, 15, 16, 17, 47 },
         .dma2 = { 56, 57, 58, 59, 60, 68, 69, 70 },
     },
@@ -299,13 +266,49 @@ static const DmMc02BoardProfile * const dm_mc02_profiles[] = {
     &stm32h723_eval_profile,
 };
 
+static const DmMc02BoardProfile dm_mc02_minimal_profile = {
+    .name = "STM32H723-MINIMAL",
+    .soc = &dm_mc02_stm32h723_soc,
+    .minimal = true,
+    .devices = {
+        .led = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .buzzer = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .user_key = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .power_out1 = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .power_out2 = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .power_5v = { DM_MC02_BOARD_PIN_NONE, 0 },
+        .bmi_int = {
+            { DM_MC02_BOARD_PIN_NONE, 0 }, { DM_MC02_BOARD_PIN_NONE, 0 },
+            { DM_MC02_BOARD_PIN_NONE, 0 }, { DM_MC02_BOARD_PIN_NONE, 0 },
+        },
+        .tim1_index = UINT_MAX,
+        .tim8_index = UINT_MAX,
+        .bmi_spi_controller = 0,
+        .power_gpio_bank = DM_MC02_BOARD_PIN_NONE,
+    },
+    .tim2 = {
+        .base = 0x40000000, .irq = 28,
+        .clock_domain = DM_MC02_BOARD_TIMER_CLOCK_APB1,
+        .trgo_source_id = DM_MC02_TRIGGER_SOURCE_NONE,
+        .trgo2_source_id = DM_MC02_TRIGGER_SOURCE_NONE,
+    },
+};
+
 const DmMc02BoardProfile *dm_mc02_board_dm_mc02(void)
 {
     return &dm_mc02_profile;
 }
 
+const DmMc02BoardProfile *dm_mc02_board_stm32h723_minimal(void)
+{
+    return &dm_mc02_minimal_profile;
+}
+
 const DmMc02BoardProfile *dm_mc02_board_lookup(const char *name)
 {
+    if (name && g_str_equal(name, "STM32H723-MINIMAL")) {
+        return dm_mc02_board_stm32h723_minimal();
+    }
     for (size_t i = 0; i < ARRAY_SIZE(dm_mc02_profiles); ++i) {
         if (!name || !name[0] ||
             g_str_equal(name, dm_mc02_profiles[i]->name)) {
@@ -383,10 +386,13 @@ bool dm_mc02_board_decode_gpio_outputs(
         gpio_count < board->soc->gpio_bank_count ||
         board->soc->gpio_bank_count > DM_MC02_BOARD_GPIO_BANK_COUNT ||
         board->uart_count > DM_MC02_BOARD_UART_COUNT ||
-        board->devices.power_gpio_bank >= gpio_count) {
+        (!board->minimal && board->devices.power_gpio_bank >= gpio_count)) {
         return false;
     }
     memset(signals, 0, sizeof(*signals));
+    if (board->minimal) {
+        return true;
+    }
     devices = &board->devices;
     signals->power_gpio_odr = gpio[devices->power_gpio_bank].odr;
     signals->led_high = dm_mc02_board_gpio_high(board, gpio, devices->led);
@@ -543,8 +549,6 @@ static bool dm_mc02_board_validate_timer_route(
 bool dm_mc02_board_validate(const DmMc02BoardProfile *board, Error **errp)
 {
     bool serial_used[11] = { [0] = true, [10] = true };
-    bool dma1_stream_used[DM_MC02_BOARD_DMA_STREAM_COUNT] = { 0 };
-    bool dma2_stream_used[DM_MC02_BOARD_DMA_STREAM_COUNT] = { 0 };
     bool bmi_target_seen[2] = { false, false };
 
     if (!board || !board->name || !board->name[0] || !board->soc) {
@@ -577,41 +581,36 @@ bool dm_mc02_board_validate(const DmMc02BoardProfile *board, Error **errp)
                    board->name);
         return false;
     }
-    if (!board->timer_count ||
-        (board->devices.tim1_index != UINT_MAX &&
-         board->devices.tim1_index >= board->timer_count) ||
-        board->devices.tim8_index >= board->timer_count ||
-        board->devices.buzzer_timer_index >= board->timer_count ||
-        board->devices.buzzer_channel < 1 ||
-        board->devices.buzzer_channel > 4) {
+    if (!board->minimal &&
+        (!board->timer_count ||
+         (board->devices.tim1_index != UINT_MAX &&
+          board->devices.tim1_index >= board->timer_count) ||
+         board->devices.tim8_index >= board->timer_count)) {
         error_setg(errp, "board profile '%s' has an invalid timer wiring",
                    board->name);
         return false;
     }
-    if (board->devices.buzzer_gpio_af > 15) {
-        error_setg(errp, "board profile '%s' has an invalid buzzer GPIO AF",
+    if (!board->minimal &&
+        (board->devices.buzzer_timer_index >= board->timer_count ||
+         board->devices.buzzer_channel < 1 ||
+         board->devices.buzzer_channel > 4 || board->devices.buzzer_gpio_af > 15)) {
+        error_setg(errp, "board profile '%s' has invalid buzzer wiring",
                    board->name);
         return false;
     }
-    if (board->devices.ws2812_dma_controller > 1 ||
-        board->devices.ws2812_dma_stream >= DM_MC02_BOARD_DMA_STREAM_COUNT) {
+    if (!board->minimal &&
+        (board->devices.ws2812_dma_controller > 1 ||
+         board->devices.ws2812_dma_stream >= DM_MC02_BOARD_DMA_STREAM_COUNT)) {
         error_setg(errp, "board profile '%s' has invalid WS2812 DMA wiring",
                    board->name);
         return false;
     }
-    if (board->devices.bmi_spi_controller != 2 ||
-        board->devices.bmi_spi_tx_dma > 1 ||
-        board->devices.bmi_spi_rx_dma > 1 ||
-        board->devices.bmi_spi_tx_stream >= DM_MC02_BOARD_DMA_STREAM_COUNT ||
-        board->devices.bmi_spi_rx_stream >= DM_MC02_BOARD_DMA_STREAM_COUNT ||
-        board->devices.bmi_spi_tx_request > 0x7f ||
-        board->devices.bmi_spi_rx_request > 0x7f) {
-        error_setg(errp, "board profile '%s' has unsupported BMI088 SPI/DMA wiring",
+    if (board->devices.bmi_spi_controller && board->devices.bmi_spi_controller != 2) {
+        error_setg(errp, "board profile '%s' has unsupported BMI088 SPI wiring",
                    board->name);
         return false;
     }
-    if ((board->spi_cs_route_count && !board->spi_cs_routes) ||
-        !board->spi_cs_route_count) {
+    if (board->spi_cs_route_count && !board->spi_cs_routes) {
         error_setg(errp, "board profile '%s' has no SPI CS route table",
                    board->name);
         return false;
@@ -643,8 +642,12 @@ bool dm_mc02_board_validate(const DmMc02BoardProfile *board, Error **errp)
     for (size_t i = 0; i < board->spi_cs_route_count; ++i) {
         const DmMc02BoardSpiCsRoute *route = &board->spi_cs_routes[i];
 
-        if (!route->controller || route->target_index >= 32 ||
-            !dm_mc02_board_validate_pin(board, route->pin, "SPI CS", errp)) {
+        if (!route->controller || route->controller > 2 || route->target_index >= 32) {
+            error_setg(errp, "board profile '%s' has invalid SPI route %zu",
+                       board->name, i);
+            return false;
+        }
+        if (!dm_mc02_board_validate_pin(board, route->pin, "SPI CS", errp)) {
             return false;
         }
         for (size_t j = 0; j < i; ++j) {
@@ -664,32 +667,52 @@ bool dm_mc02_board_validate(const DmMc02BoardProfile *board, Error **errp)
             bmi_target_seen[route->target_index] = true;
         }
     }
-    if (!bmi_target_seen[0] || !bmi_target_seen[1]) {
+    if (board->devices.bmi_spi_controller &&
+        (!bmi_target_seen[0] || !bmi_target_seen[1])) {
         error_setg(errp,
                    "board profile '%s' must route BMI088 SPI targets 0 and 1",
                    board->name);
         return false;
     }
-    if (board->devices.power_gpio_bank >= board->soc->gpio_bank_count ||
-        board->devices.power_vin_adc_channel >= 32 ||
-        board->devices.power_key_adc_channel >= 32) {
+    if (board->minimal && board->devices.bmi_spi_controller) {
+        error_setg(errp, "minimal board profile '%s' must not wire a BMI088",
+                   board->name);
+        return false;
+    }
+    if (!board->minimal &&
+        (board->devices.power_gpio_bank >= board->soc->gpio_bank_count ||
+         board->devices.power_vin_adc_channel >= 32 ||
+         board->devices.power_key_adc_channel >= 32)) {
         error_setg(errp, "board profile '%s' has invalid power wiring",
                    board->name);
         return false;
     }
-    if (!dm_mc02_board_validate_pin(board, board->devices.led, "LED", errp) ||
-        !dm_mc02_board_validate_pin(board, board->devices.buzzer, "buzzer", errp) ||
-        !dm_mc02_board_validate_pin(board, board->devices.user_key, "user-key", errp) ||
-        !dm_mc02_board_validate_pin(board, board->devices.power_out1, "power-out1", errp) ||
-        !dm_mc02_board_validate_pin(board, board->devices.power_out2, "power-out2", errp) ||
-        !dm_mc02_board_validate_pin(board, board->devices.power_5v, "5V", errp)) {
-        return false;
+    if (!board->minimal) {
+        if (!dm_mc02_board_validate_pin(board, board->devices.led, "LED", errp) ||
+            !dm_mc02_board_validate_pin(board, board->devices.buzzer, "buzzer", errp) ||
+            !dm_mc02_board_validate_pin(board, board->devices.user_key, "user-key", errp) ||
+            !dm_mc02_board_validate_pin(board, board->devices.power_out1, "power-out1", errp) ||
+            !dm_mc02_board_validate_pin(board, board->devices.power_out2, "power-out2", errp) ||
+            !dm_mc02_board_validate_pin(board, board->devices.power_5v, "5V", errp)) {
+            return false;
+        }
     }
 
-    if (!dm_mc02_board_validate_irq(board, board->irqs.adc, "ADC", errp) ||
-        !dm_mc02_board_validate_irq(board, board->irqs.rng, "RNG", errp) ||
-        !dm_mc02_board_validate_irq(board, board->irqs.usb, "USB", errp) ||
-        !dm_mc02_board_validate_irq(board, board->irqs.wwdg, "WWDG", errp) ||
+    for (unsigned i = 0; i < ARRAY_SIZE(board->devices.bmi_int); ++i) {
+        DmMc02BoardPin pin = board->devices.bmi_int[i];
+
+        if (pin.bank != DM_MC02_BOARD_PIN_NONE &&
+            !dm_mc02_board_validate_pin(board, pin, "BMI088 INT", errp)) {
+            return false;
+        }
+    }
+    if ((!board->minimal &&
+         (!dm_mc02_board_validate_irq(board, board->irqs.spi1, "SPI1", errp) ||
+          !dm_mc02_board_validate_irq(board, board->irqs.spi2, "SPI2", errp) ||
+          !dm_mc02_board_validate_irq(board, board->irqs.adc, "ADC", errp) ||
+          !dm_mc02_board_validate_irq(board, board->irqs.rng, "RNG", errp) ||
+          !dm_mc02_board_validate_irq(board, board->irqs.usb, "USB", errp) ||
+          !dm_mc02_board_validate_irq(board, board->irqs.wwdg, "WWDG", errp))) ||
         !dm_mc02_board_validate_timer_route(
             board, &board->tim2, 0, board->soc->tim2_base, "TIM2", errp)) {
         return false;
@@ -750,50 +773,21 @@ bool dm_mc02_board_validate(const DmMc02BoardProfile *board, Error **errp)
         serial_used[route->serial_slot] = true;
     }
 
-    for (unsigned i = 0; i < DM_MC02_BOARD_EXTI_ROUTE_COUNT; ++i) {
-        if (!dm_mc02_board_validate_irq(board, board->irqs.exti[i],
-                                        "EXTI", errp)) {
-            return false;
+    if (!board->minimal) {
+        for (unsigned i = 0; i < DM_MC02_BOARD_EXTI_ROUTE_COUNT; ++i) {
+            if (!dm_mc02_board_validate_irq(board, board->irqs.exti[i],
+                                            "EXTI", errp)) {
+                return false;
+            }
         }
-    }
-    for (unsigned i = 0; i < DM_MC02_BOARD_DMA_STREAM_COUNT; ++i) {
-        if (!dm_mc02_board_validate_irq(board, board->irqs.dma1[i],
-                                        "DMA1", errp) ||
-            !dm_mc02_board_validate_irq(board, board->irqs.dma2[i],
-                                        "DMA2", errp)) {
-            return false;
+        for (unsigned i = 0; i < DM_MC02_BOARD_DMA_STREAM_COUNT; ++i) {
+            if (!dm_mc02_board_validate_irq(board, board->irqs.dma1[i],
+                                            "DMA1", errp) ||
+                !dm_mc02_board_validate_irq(board, board->irqs.dma2[i],
+                                            "DMA2", errp)) {
+                return false;
+            }
         }
-    }
-
-    if ((board->dma1_uart_route_count && !board->dma1_uart_routes) ||
-        (board->dma2_uart_route_count && !board->dma2_uart_routes)) {
-        error_setg(errp, "board profile '%s' has a missing DMA UART route table",
-                   board->name);
-        return false;
-    }
-    for (size_t i = 0; i < board->dma1_uart_route_count; ++i) {
-        const DmMc02BoardDmaUartRoute *route = &board->dma1_uart_routes[i];
-
-        if (route->stream >= DM_MC02_BOARD_DMA_STREAM_COUNT ||
-            route->uart_index >= board->uart_count ||
-            dma1_stream_used[route->stream]) {
-            error_setg(errp, "board profile '%s' has invalid DMA1 UART route %zu",
-                       board->name, i);
-            return false;
-        }
-        dma1_stream_used[route->stream] = true;
-    }
-    for (size_t i = 0; i < board->dma2_uart_route_count; ++i) {
-        const DmMc02BoardDmaUartRoute *route = &board->dma2_uart_routes[i];
-
-        if (route->stream >= DM_MC02_BOARD_DMA_STREAM_COUNT ||
-            route->uart_index >= board->uart_count ||
-            dma2_stream_used[route->stream]) {
-            error_setg(errp, "board profile '%s' has invalid DMA2 UART route %zu",
-                       board->name, i);
-            return false;
-        }
-        dma2_stream_used[route->stream] = true;
     }
 
     return true;
@@ -806,11 +800,17 @@ void dm_mc02_board_connect_irqs(const DmMc02BoardProfile *board,
                                 DmMc02Tim2 *tim2, DmMc02Tim2 *tim_aux,
                                 DmMc02Fdcan *fdcan, DmMc02Uart *uart,
                                 DmMc02Rng *rng,
+                                DmMc02Spi *spi1, DmMc02Spi *spi2,
                                 DmMc02Dma *dma1, DmMc02Dma *dma2,
                                 DmMc02Usb *usb, DmMc02Wwdg *wwdg,
                                 Error **errp)
 {
     DmMc02ExtiIrqRoute exti_routes[DM_MC02_EXTI_IRQ_GROUP_COUNT];
+
+    dm_mc02_tim2_set_irq(tim2, qdev_get_gpio_in(armv7m, board->tim2.irq));
+    if (board->minimal) {
+        return;
+    }
 
     for (unsigned line = 0; line < DM_MC02_EXTI_IRQ_GROUP_COUNT; ++line) {
         exti_routes[line] = (DmMc02ExtiIrqRoute) {
@@ -838,12 +838,12 @@ void dm_mc02_board_connect_irqs(const DmMc02BoardProfile *board,
     dm_mc02_adc_set_irq(adc2, qdev_get_gpio_in(*adc_irq_or, 1));
 
     dm_mc02_rng_set_irq(rng, qdev_get_gpio_in(armv7m, board->irqs.rng));
+    dm_mc02_spi_set_irq(spi1, qdev_get_gpio_in(armv7m, board->irqs.spi1));
+    dm_mc02_spi_set_irq(spi2, qdev_get_gpio_in(armv7m, board->irqs.spi2));
 
     dm_mc02_usb_set_irq(usb, qdev_get_gpio_in(armv7m, board->irqs.usb));
     dm_mc02_wwdg_set_irq(wwdg, qdev_get_gpio_in(armv7m, board->irqs.wwdg));
 
-    dm_mc02_tim2_set_irq(tim2,
-                         qdev_get_gpio_in(armv7m, board->tim2.irq));
     for (size_t i = 0; i < board->timer_count; ++i) {
         dm_mc02_tim2_set_irq(&tim_aux[i],
                              qdev_get_gpio_in(armv7m, board->timers[i].irq));

@@ -3,9 +3,11 @@
 #include "qemu/osdep.h"
 #include "libqtest.h"
 #include "qemu/bswap.h"
+#ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <poll.h>
+#endif
 
 #define U 0x40040000
 #define ENABLE (1u << 31)
@@ -18,9 +20,14 @@ static void read_exact(void *buffer, size_t length)
 {
     uint8_t *p = buffer;
     while (length) {
+#ifdef _WIN32
+        WSAPOLLFD fd = { .fd = _get_osfhandle(peer), .events = POLLIN };
+        g_assert_cmpint(WSAPoll(&fd, 1, 3000), ==, 1);
+#else
         struct pollfd fd = { .fd = peer, .events = POLLIN };
         g_assert_cmpint(poll(&fd, 1, 3000), ==, 1);
-        ssize_t n = read(peer, p, length);
+#endif
+        ssize_t n = recv(peer, p, length, 0);
         g_assert_cmpint(n, >, 0);
         p += n; length -= n;
     }
@@ -32,7 +39,7 @@ static void request(unsigned kind, unsigned id, unsigned ep, bool in,
     stl_be_p(b, 32); stl_be_p(b + 4, kind); stl_be_p(b + 8, id);
     stl_be_p(b + 12, ep); stl_be_p(b + 16, in); stl_be_p(b + 20, length);
     if (setup) { memcpy(b + 28, setup, 8); }
-    g_assert_cmpint(write(peer, b, sizeof(b)), ==, sizeof(b));
+    g_assert_cmpint(send(peer, b, sizeof(b), 0), ==, sizeof(b));
 }
 static void response(unsigned kind, unsigned id, int status,
                      const uint8_t *expected, unsigned length)

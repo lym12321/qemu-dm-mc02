@@ -5,6 +5,7 @@
 #include "exec/memory.h"
 #include "hw/arm/dm_mc02_dma.h"
 #include "hw/arm/dm_mc02_spi_target.h"
+#include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
 
@@ -26,6 +27,8 @@ typedef struct DmMc02Spi {
     uint32_t cr2;
     uint32_t cfg1;
     uint32_t cfg2;
+    uint32_t ier;
+    qemu_irq irq;
     uint32_t transfer_remaining;
     uint8_t rx;
     bool rx_valid;
@@ -52,6 +55,7 @@ void dm_mc02_spi_init(DmMc02Spi *spi, Object *owner, const char *name,
                       bool dma_timer);
 void dm_mc02_spi_cleanup(DmMc02Spi *spi);
 void dm_mc02_spi_reset(DmMc02Spi *spi);
+void dm_mc02_spi_set_irq(DmMc02Spi *spi, qemu_irq irq);
 
 void dm_mc02_spi_set_dma_channels(DmMc02Spi *spi,
                                   const DmMc02SpiDmaChannel *tx,
@@ -64,7 +68,12 @@ void dm_mc02_spi_set_dma_endpoint(DmMc02Spi *spi, bool enabled);
 /* Retry a pending RXDR result after the board observes the configured RX DMA
  * stream becoming enabled.  This is a one-beat data-path hook; the DMA stream
  * still owns arbitration, addresses and status. */
+bool dm_mc02_spi_dma_stream_matches(const DmMc02Spi *spi,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr,
+                                     bool tx);
 void dm_mc02_spi_dma_rx_stream_enabled(DmMc02Spi *spi);
+void dm_mc02_spi_dma_tx_stream_enabled(DmMc02Spi *spi);
 
 /* Restore a GPIO-derived selection snapshot without invoking target select
  * callbacks.  Board composition must use this only after all target state
@@ -72,17 +81,18 @@ void dm_mc02_spi_dma_rx_stream_enabled(DmMc02Spi *spi);
 void dm_mc02_spi_restore_selected_mask(DmMc02Spi *spi,
                                        uint32_t selected_mask);
 
-/* Rebuild the optional TX-DMA timer after component state restore.  Target,
+/* Rebuild the IRQ level and optional TX-DMA timer after restore.  Target,
  * DMA and GPIO-selection wiring remain caller-owned runtime state. */
 void dm_mc02_spi_sync_runtime(DmMc02Spi *spi);
 
 /* Component-only state contract; machine-level migration is not registered. */
+bool dm_mc02_spi_state_valid(const DmMc02Spi *state);
 const VMStateDescription *dm_mc02_spi_vmstate(void);
 
 /* Raw component description for an enclosing composition.  It has the same
  * data fields as dm_mc02_spi_vmstate(), but deliberately has no post-load;
- * the enclosing composition activates runtime continuations after its other
- * components and selection snapshot are valid. */
+ * the enclosing composition must check dm_mc02_spi_state_valid() before
+ * activating runtime continuations. */
 const VMStateDescription *dm_mc02_spi_vmstate_raw(void);
 extern const VMStateDescription vmstate_dm_mc02_spi_raw;
 

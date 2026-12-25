@@ -24,8 +24,9 @@
 
 #define USART_CR1_RE   (1u << 2)
 #define USART_CR1_TE   (1u << 3)
-#define USART_CR1_OVER8 (1u << 15)
+#define USART_CR1_UE   (1u << 0)
 #define USART_CR1_IDLEIE (1u << 4)
+#define USART_CR1_RXNEIE (1u << 5)
 #define USART_CR1_TCIE (1u << 6)
 #define USART_CR1_TXEIE (1u << 7)
 #define USART_CR3_DMAR (1u << 6)
@@ -152,9 +153,8 @@ static DmUartTiming uart_current_timing(const DmMc02Uart *s)
     uint32_t presc = uart_load(s, USART_PRESC, 4);
     uint32_t brr = uart_load(s, USART_BRR, 4);
 
-    return dm_uart_timing_calculate(
-        s->kernel_clock_hz, brr, presc & 0xfu,
-        (cr1 & USART_CR1_OVER8) != 0);
+    return dm_uart_frame_timing(s->kernel_clock_hz, brr, presc & 0xfu,
+                                cr1, uart_load(s, USART_CR2, 4));
 }
 
 static void uart_tx_flush(void *opaque)
@@ -307,16 +307,31 @@ static void uart_tx_enqueue(DmMc02Uart *s, uint8_t byte)
     uart_tx_flush(s);
 }
 
+static bool uart_tx_enabled(uint32_t cr1)
+{
+    return (cr1 & (USART_CR1_UE | USART_CR1_TE)) ==
+           (USART_CR1_UE | USART_CR1_TE);
+}
+
+static bool uart_rx_enabled(uint32_t cr1)
+{
+    return (cr1 & (USART_CR1_UE | USART_CR1_RE)) ==
+           (USART_CR1_UE | USART_CR1_RE);
+}
+
 static void uart_update_irq(DmMc02Uart *s)
 {
     uint32_t cr1 = uart_load(s, USART_CR1, 4);
     uint32_t cr3 = uart_load(s, USART_CR3, 4);
     uint32_t isr = uart_load(s, USART_ISR, 4);
-    bool asserted = ((cr1 & USART_CR1_IDLEIE) &&
-                     (isr & USART_ISR_IDLE)) ||
-                    ((cr1 & USART_CR1_TCIE) && (isr & USART_ISR_TC)) ||
-                    ((cr1 & USART_CR1_TXEIE) && (isr & USART_ISR_TXE)) ||
-                    ((cr3 & USART_CR3_EIE) && (isr & USART_ISR_ORE));
+    bool rx_irq = ((cr1 & USART_CR1_IDLEIE) && (isr & USART_ISR_IDLE)) ||
+                  ((cr1 & USART_CR1_RXNEIE) &&
+                   (isr & (USART_ISR_RXNE | USART_ISR_ORE))) ||
+                  ((cr3 & USART_CR3_EIE) && (isr & USART_ISR_ORE));
+    bool tx_irq = ((cr1 & USART_CR1_TCIE) && (isr & USART_ISR_TC)) ||
+                  ((cr1 & USART_CR1_TXEIE) && (isr & USART_ISR_TXE));
+    bool asserted = (uart_rx_enabled(cr1) && rx_irq) ||
+                    (uart_tx_enabled(cr1) && tx_irq);
 
     if (s->irq && (!s->irq_level_valid || s->irq_level != asserted)) {
         s->irq_level = asserted;
@@ -328,8 +343,9 @@ static void uart_update_irq(DmMc02Uart *s)
 static bool uart_tx_allowed(const DmMc02Uart *s)
 {
     uint32_t cr3;
+    uint32_t cr1 = uart_load(s, USART_CR1, 4);
 
-    if (!(uart_load(s, USART_CR1, 4) & USART_CR1_TE) ||
+    if (!uart_tx_enabled(cr1) ||
         (s->rs485_enabled && !s->transceiver_powered)) {
         return false;
     }
@@ -361,15 +377,15 @@ static bool uart_tx_allowed(const DmMc02Uart *s)
     }
 }
 
+static bool uart_rx_allowed(const DmMc02Uart *s);
+
 static bool uart_dma_tx_pending(const DmMc02Uart *s)
 {
-    uint32_t cr3;
-
-    if (!s->dma_tx || !s->dmamux_tx) {
+    if (!s->dma_tx || !s->dmamux_tx ||
+        !uart_tx_enabled(uart_load(s, USART_CR1, 4))) {
         return false;
     }
-    cr3 = uart_load(s, USART_CR3, 4);
-    return (cr3 & USART_CR3_DMAT) != 0;
+    return (uart_load(s, USART_CR3, 4) & USART_CR3_DMAT) != 0;
 }
 
 static void uart_dma_tx_kick(DmMc02Uart *s)
@@ -378,7 +394,8 @@ static void uart_dma_tx_kick(DmMc02Uart *s)
         uart_timer_del(s->dma_tx_timer, &s->dma_tx_next_ns);
         return;
     }
-    if (!s->dma_tx_timer) {
+    if (!s->dma_tx_timer || s->dma_tx_next_ns ||
+        s->tx_fifo_len == DM_MC02_UART_TX_FIFO_SIZE) {
         return;
     }
     uart_timer_mod_after(s->dma_tx_timer, &s->dma_tx_next_ns, 1);
@@ -388,17 +405,21 @@ static void uart_update_rxne(DmMc02Uart *s)
 {
     uint32_t isr = uart_load(s, USART_ISR, 4);
 
+    if (!!(isr & USART_ISR_RXNE) == (s->rx_fifo_len != 0)) {
+        return;
+    }
     if (s->rx_fifo_len != 0) {
         isr |= USART_ISR_RXNE;
     } else {
         isr &= ~USART_ISR_RXNE;
     }
     uart_store(s, USART_ISR, isr, 4);
+    uart_update_irq(s);
 }
 
 static bool uart_rx_allowed(const DmMc02Uart *s)
 {
-    return (uart_load(s, USART_CR1, 4) & USART_CR1_RE) &&
+    return uart_rx_enabled(uart_load(s, USART_CR1, 4)) &&
            (!s->rs485_enabled || s->transceiver_powered);
 }
 
@@ -697,13 +718,8 @@ static DmMc02DmaEndpointResult uart_dma_endpoint_write_ex(
 
 static bool uart_dma_rx_request(DmMc02Uart *s)
 {
-    uint32_t cr3;
-
-    if (!s->dma_rx || !s->dmamux_rx) {
-        return false;
-    }
-    cr3 = uart_load(s, USART_CR3, 4);
-    if (!(cr3 & USART_CR3_DMAR)) {
+    if (!s->dma_rx || !s->dmamux_rx || !uart_rx_allowed(s) ||
+        !(uart_load(s, USART_CR3, 4) & USART_CR3_DMAR)) {
         return false;
     }
     if (s->dma_endpoint_enabled) {
@@ -719,10 +735,6 @@ static bool uart_dma_rx_request(DmMc02Uart *s)
 
 static void uart_dma_rx_drain(DmMc02Uart *s)
 {
-    if (!s->dma_rx || !s->dmamux_rx ||
-        !(uart_load(s, USART_CR3, 4) & USART_CR3_DMAR)) {
-        return;
-    }
     while (s->rx_fifo_len != 0) {
         uint16_t before = s->rx_fifo_len;
 
@@ -735,35 +747,31 @@ static void uart_dma_rx_drain(DmMc02Uart *s)
 static void uart_dma_tx_tick(void *opaque)
 {
     DmMc02Uart *s = opaque;
+    unsigned capacity = DM_MC02_UART_TX_FIFO_SIZE - s->tx_fifo_len;
+    unsigned items = MIN(capacity, DM_MC02_UART_DMA_BATCH_MAX);
     bool moved = false;
 
     s->dma_tx_next_ns = 0;
 
-    /* A one-item timer cadence made long DMA transfers pay one virtual-clock
-     * heap operation per byte.  Keep each peripheral write observable, but
-     * amortize request lookup and IRQ propagation over a small bounded batch.
-     * The DMA layer still performs one address-space transaction per byte. */
-    if (uart_dma_tx_pending(s)) {
+    /* MMIO writes cannot signal RETRY. Reserve space for the whole batch
+     * on either path and let TX service wake DMA when space returns. */
+    if (items && uart_dma_tx_pending(s)) {
         if (s->dma_endpoint_enabled) {
             moved = dm_mc02_dma_request_endpoint_batch(
                 s->dma_tx, s->dmamux_tx, s->dma_tx_request_id,
                 s->dma_tx_peripheral_addr, &s->dma_tx_endpoint,
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                DM_MC02_UART_DMA_BATCH_MAX);
+                items);
         } else {
             moved = dm_mc02_dma_request_batch(
                 s->dma_tx, s->dmamux_tx, s->dma_tx_request_id,
-                s->dma_tx_peripheral_addr, DM_MC02_UART_DMA_BATCH_MAX);
+                s->dma_tx_peripheral_addr, items);
         }
     }
     if (moved) {
         s->dma_tx_started = true;
-    }
-    if (moved && uart_dma_tx_pending(s)) {
-        /* Keep a timer boundary between bounded batches. */
-        uart_timer_mod_after(s->dma_tx_timer, &s->dma_tx_next_ns, 1);
-    } else if (!moved && uart_dma_tx_pending(s) && !s->dma_tx_started &&
-               s->tx_fifo_len != DM_MC02_UART_TX_FIFO_SIZE) {
+        uart_dma_tx_kick(s);
+    } else if (items && !s->dma_tx_started && uart_dma_tx_pending(s)) {
         /* The stream may be enabled after DMAT.  Retry without a tight host
          * loop while waiting for DMA EN/DMAMUX configuration. */
         uart_timer_mod_after(s->dma_tx_timer, &s->dma_tx_next_ns, 1000);
@@ -889,10 +897,10 @@ static uint32_t uart_status(const DmMc02Uart *s)
     uint32_t isr = uart_load(s, USART_ISR, 4);
 
     isr |= USART_ISR_TXE;
-    if (cr1 & USART_CR1_RE) {
+    if (uart_rx_enabled(cr1)) {
         isr |= USART_ISR_REACK;
     }
-    if (cr1 & USART_CR1_TE) {
+    if (uart_tx_enabled(cr1)) {
         isr |= USART_ISR_TEACK;
     }
     return isr;
@@ -955,29 +963,27 @@ static void dm_mc02_uart_write(void *opaque, hwaddr offset, uint64_t value,
     }
     old_cr3 = offset == USART_CR3 ? uart_load(s, USART_CR3, 4) : 0;
     uart_store(s, offset, value, size);
-    if (offset == USART_CR1 || offset == USART_BRR ||
+    if (offset == USART_CR1 || offset == USART_CR2 || offset == USART_BRR ||
         offset == USART_PRESC) {
         uart_update_tx_timing(s);
     }
     if (offset == USART_CR1 || offset == USART_CR3) {
         uart_update_irq(s);
     }
-    if (offset == USART_CR1 && (value & USART_CR1_RE) && s->chr_enabled) {
+    if (offset == USART_CR1 && uart_rx_allowed(s) && s->chr_enabled) {
         qemu_chr_fe_accept_input(&s->chr);
     }
     if (offset == USART_CR1 || offset == USART_CR3) {
+        if (offset == USART_CR3 && !(old_cr3 & USART_CR3_DMAT)) {
+            s->dma_tx_started = false;
+        }
         uart_dma_rx_drain(s);
         uart_rx_kick(s);
+        uart_tx_flush(s);
+        uart_dma_tx_kick(s);
     }
     if (offset == USART_TDR) {
         uart_tdr_write(s, value);
-    }
-    if (offset == USART_CR3 &&
-        (uart_load(s, USART_CR3, 4) & USART_CR3_DMAT)) {
-        if (!(old_cr3 & USART_CR3_DMAT)) {
-            s->dma_tx_started = false;
-        }
-        uart_dma_tx_kick(s);
     }
 }
 
@@ -1099,10 +1105,8 @@ void dm_mc02_uart_reset(DmMc02Uart *s)
         timer_del(s->rx_timer);
     }
     uart_idle_timer_cancel(s);
-    s->tx_timing = dm_uart_timing_calculate(
-        s->kernel_clock_hz, 0, 0, false);
-    s->rx_timing = dm_uart_timing_calculate(
-        s->kernel_clock_hz, 0, 0, false);
+    s->tx_timing = uart_current_timing(s);
+    s->rx_timing = s->tx_timing;
     uart_store(s, USART_ISR, USART_ISR_TXE | USART_ISR_TC, 4);
     uart_update_irq(s);
 }
@@ -1272,6 +1276,20 @@ void dm_mc02_uart_set_dma_endpoint(DmMc02Uart *state, bool enabled)
     uart_dma_rx_drain(state);
     uart_rx_kick(state);
     uart_dma_tx_kick(state);
+}
+
+bool dm_mc02_uart_dma_stream_matches(const DmMc02Uart *state,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr,
+                                     bool tx)
+{
+    return state && dma && dma->dmamux &&
+           (tx ? state->dmamux_tx == dma->dmamux &&
+                 state->dma_tx_request_id == request_id &&
+                 state->dma_tx_peripheral_addr == addr :
+                 state->dmamux_rx == dma->dmamux &&
+                 state->dma_rx_request_id == request_id &&
+                 state->dma_rx_peripheral_addr == addr);
 }
 
 void dm_mc02_uart_dma_tx_stream_enabled(DmMc02Uart *state)

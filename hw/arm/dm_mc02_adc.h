@@ -202,8 +202,10 @@ void dm_mc02_adc_set_dma_endpoint(DmMc02Adc *state, bool enabled);
 
 /* Retry a pending ADC_DR result after the board observes a DMA1 stream
  * becoming enabled.  DMA still owns stream selection, addresses and status. */
+bool dm_mc02_adc_dma_stream_matches(const DmMc02Adc *state,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr);
 void dm_mc02_adc_dma_stream_enabled(DmMc02Adc *state);
-
 /* Set canonical raw16 inputs for conversion ranks 1 and 2. */
 void dm_mc02_adc_set_samples(DmMc02Adc *state, uint16_t first,
                              uint16_t second);

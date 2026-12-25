@@ -368,6 +368,9 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
     }
 
     /* Note that we must realize the NVIC after the CPU */
+    if (s->enable_dwt_cyccnt) {
+        qdev_connect_clock_in(DEVICE(&s->nvic), "dwtclk", s->cpuclk);
+    }
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->nvic), errp)) {
         return;
     }
@@ -389,7 +392,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
      * banked version of all of these.
      *
      * The default behaviour for unimplemented registers/ranges
-     * (for instance the Data Watchpoint and Trace unit at 0xe0001000)
+     * (including any unimplemented DWT registers at 0xe0001000)
      * is to RAZ/WI for privileged access and BusFault for non-privileged
      * access.
      *
@@ -400,7 +403,7 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
      *  0x100..0x7ec - NVIC
      *  0x7f0..0xcff - Reserved
      *  0xd00..0xd3c - SCS registers
-     *  0xd40..0xeff - Reserved or Not implemented
+     *  0xdfc - DEMCR (optional TRCENA bit)
      *  0xf00 - STIR
      *
      * Some registers within this space are banked between security states.
@@ -438,6 +441,10 @@ static void armv7m_realize(DeviceState *dev, Error **errp)
 
     memory_region_add_subregion(&s->container, 0xe000e000,
                                 sysbus_mmio_get_region(sbd, 0));
+    if (s->enable_dwt_cyccnt) {
+        memory_region_add_subregion(&s->container, 0xe0001000,
+                                    sysbus_mmio_get_region(sbd, 1));
+    }
     if (arm_feature(&s->cpu->env, ARM_FEATURE_V8)) {
         /* Create the NS alias region for the NVIC sysregs */
         memory_region_init_io(&s->sysreg_ns_mem, OBJECT(s),
@@ -548,6 +555,7 @@ static Property armv7m_properties[] = {
     DEFINE_PROP_UINT32("init-svtor", ARMv7MState, init_svtor, 0),
     DEFINE_PROP_UINT32("init-nsvtor", ARMv7MState, init_nsvtor, 0),
     DEFINE_PROP_BOOL("enable-bitband", ARMv7MState, enable_bitband, false),
+    DEFINE_PROP_BOOL("enable-dwt-cyccnt", ARMv7MState, enable_dwt_cyccnt, false),
     DEFINE_PROP_BOOL("start-powered-off", ARMv7MState, start_powered_off,
                      false),
     DEFINE_PROP_BOOL("vfp", ARMv7MState, vfp, true),
