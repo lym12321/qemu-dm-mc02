@@ -1,6 +1,7 @@
 /* Composite VMState for the reusable SPI/BMI088 link. */
 #include "qemu/osdep.h"
 #include "hw/arm/dm_mc02_bmi088_spi_link.h"
+#include "hw/arm/dm_mc02_bmi088_irq.h"
 
 static int dm_mc02_bmi088_spi_link_pre_save(void *opaque)
 {
@@ -20,6 +21,7 @@ static int dm_mc02_bmi088_spi_link_post_load(void *opaque, int version_id)
     DmMc02Bmi088SpiLink *state = opaque;
 
     if (!state || version_id != 2 ||
+        !dm_mc02_spi_state_valid(&state->spi) ||
         state->selected_mask_snapshot &
         ~((UINT32_C(1) << DM_MC02_SPI_MAX_TARGETS) - 1) ||
         /* The composite has fixed accelerometer/gyro slots.  The die
@@ -40,6 +42,8 @@ static int dm_mc02_bmi088_spi_link_post_load(void *opaque, int version_id)
             state, state->selected_mask_snapshot)) {
         return -EINVAL;
     }
+    bmi088_sync_irq(&state->accel, true);
+    bmi088_sync_irq(&state->gyro, true);
     dm_mc02_spi_sync_runtime(&state->spi);
     return 0;
 }

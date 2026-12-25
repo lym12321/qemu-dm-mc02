@@ -17,6 +17,7 @@
 #include "qemu/timer.h"
 #include "hw/intc/armv7m_nvic.h"
 #include "hw/irq.h"
+#include "hw/qdev-clock.h"
 #include "hw/qdev-properties.h"
 #include "sysemu/tcg.h"
 #include "sysemu/runstate.h"
@@ -1023,6 +1024,84 @@ static void nvic_nmi_trigger(void *opaque, int n, int level)
     }
 }
 
+#define DEMCR_TRCENA (1U << 24)
+#define DWT_CTRL_CYCCNTENA (1U << 0)
+#define DWT_CTRL_NOPRFCNT (1U << 25)
+#define DWT_CTRL_NOEXTTRIG (1U << 26)
+#define DWT_CTRL_NOTRCPKT (1U << 27)
+
+/* Keep the epoch across reads so polling cannot discard fractional cycles. */
+static uint32_t dwt_count(NVICState *s, int64_t now)
+{
+    if (s->trcena && s->cyccntena) {
+        uint64_t elapsed_ns = now - s->cyccnt_base_ns;
+
+        return s->cyccnt + clock_ns_to_ticks(s->dwtclk, elapsed_ns);
+    }
+    return s->cyccnt;
+}
+
+/* Settle elapsed cycles at the old rate before a clock or gate change. */
+static void dwt_rebase(NVICState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->cyccnt = dwt_count(s, now);
+    s->cyccnt_base_ns = now;
+}
+
+static void dwt_clock_pre_update(void *opaque, ClockEvent event)
+{
+    dwt_rebase(opaque);
+}
+
+static MemTxResult dwt_read(void *opaque, hwaddr addr, uint64_t *data,
+                            unsigned size, MemTxAttrs attrs)
+{
+    NVICState *s = opaque;
+
+    if (attrs.user) {
+        return MEMTX_ERROR;
+    }
+    if (addr == 0) { /* DWT_CTRL */
+        *data = DWT_CTRL_NOTRCPKT | DWT_CTRL_NOEXTTRIG | DWT_CTRL_NOPRFCNT |
+                (s->cyccntena ? DWT_CTRL_CYCCNTENA : 0);
+    } else { /* DWT_CYCCNT */
+        *data = dwt_count(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult dwt_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size, MemTxAttrs attrs)
+{
+    NVICState *s = opaque;
+
+    if (attrs.user) {
+        return MEMTX_ERROR;
+    }
+    if (addr == 0) { /* DWT_CTRL */
+        bool enable = value & DWT_CTRL_CYCCNTENA;
+
+        if (enable != s->cyccntena) {
+            dwt_rebase(s);
+            s->cyccntena = enable;
+        }
+    } else { /* DWT_CYCCNT */
+        s->cyccnt = value;
+        s->cyccnt_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps dwt_ops = {
+    .read_with_attrs = dwt_read,
+    .write_with_attrs = dwt_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
 {
     ARMCPU *cpu = s->cpu;
@@ -1532,6 +1611,11 @@ static uint32_t nvic_readl(NVICState *s, uint32_t offset, MemTxAttrs attrs)
             return 0;
         }
         return cpu->env.v7m.sfar;
+    case 0xdfc: /* DEMCR */
+        if (!clock_has_source(s->dwtclk)) {
+            goto bad_offset;
+        }
+        return s->trcena ? DEMCR_TRCENA : 0;
     case 0xf04: /* RFSR */
         if (!cpu_isar_feature(aa32_ras, cpu)) {
             goto bad_offset;
@@ -2078,6 +2162,19 @@ static void nvic_writel(NVICState *s, uint32_t offset, uint32_t value,
         }
         cpu->env.v7m.sfsr = value;
         break;
+    case 0xdfc: /* DEMCR */
+    {
+        bool enable = value & DEMCR_TRCENA;
+
+        if (!clock_has_source(s->dwtclk)) {
+            goto bad_offset;
+        }
+        if (s->trcena != enable) {
+            dwt_rebase(s);
+            s->trcena = enable;
+        }
+        break;
+    }
     case 0xf00: /* Software Triggered Interrupt Register */
     {
         int excnum = (value & 0x1ff) + NVIC_FIRST_IRQ;
@@ -2592,6 +2689,28 @@ static const VMStateDescription vmstate_nvic_security = {
     }
 };
 
+static bool nvic_dwt_needed(void *opaque)
+{
+    NVICState *s = opaque;
+
+    return clock_has_source(s->dwtclk);
+}
+
+static const VMStateDescription vmstate_nvic_dwt = {
+    .name = "armv7m_nvic/dwt",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvic_dwt_needed,
+    .fields = (VMStateField[]) {
+        VMSTATE_CLOCK(dwtclk, NVICState),
+        VMSTATE_BOOL(trcena, NVICState),
+        VMSTATE_BOOL(cyccntena, NVICState),
+        VMSTATE_UINT32(cyccnt, NVICState),
+        VMSTATE_INT64(cyccnt_base_ns, NVICState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvic = {
     .name = "armv7m_nvic",
     .version_id = 4,
@@ -2605,6 +2724,7 @@ static const VMStateDescription vmstate_nvic = {
     },
     .subsections = (const VMStateDescription*[]) {
         &vmstate_nvic_security,
+        &vmstate_nvic_dwt,
         NULL
     }
 };
@@ -2623,6 +2743,10 @@ static void armv7m_nvic_reset(DeviceState *dev)
 
     memset(s->vectors, 0, sizeof(s->vectors));
     memset(s->sec_vectors, 0, sizeof(s->sec_vectors));
+    s->trcena = false;
+    s->cyccntena = false;
+    s->cyccnt = 0;
+    s->cyccnt_base_ns = 0;
     s->prigroup[M_REG_NS] = 0;
     s->prigroup[M_REG_S] = 0;
 
@@ -2737,13 +2861,17 @@ static void armv7m_nvic_realize(DeviceState *dev, Error **errp)
     s->num_irq += NVIC_FIRST_IRQ;
 
     /*
-     * This device provides a single memory region which covers the
-     * sysreg/NVIC registers from 0xE000E000 .. 0xE000EFFF, with the
+     * The first region covers sysreg/NVIC at 0xE000E000 .. 0xE000EFFF, with the
      * exception of the systick timer registers 0xE000E010 .. 0xE000E0FF.
      */
     memory_region_init_io(&s->sysregmem, OBJECT(s), &nvic_sysreg_ops, s,
                           "nvic_sysregs", 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->sysregmem);
+    if (clock_has_source(s->dwtclk)) {
+        memory_region_init_io(&s->dwtmem, OBJECT(s), &dwt_ops, s,
+                              "dwt-cyccnt", 8);
+        sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->dwtmem);
+    }
 }
 
 static void armv7m_nvic_instance_init(Object *obj)
@@ -2753,6 +2881,8 @@ static void armv7m_nvic_instance_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
     sysbus_init_irq(sbd, &nvic->excpout);
+    nvic->dwtclk = qdev_init_clock_in(dev, "dwtclk", dwt_clock_pre_update,
+                                      nvic, ClockPreUpdate);
     qdev_init_gpio_out_named(dev, &nvic->sysresetreq, "SYSRESETREQ", 1);
     qdev_init_gpio_in_named(dev, nvic_systick_trigger, "systick-trigger",
                             M_REG_NUM_BANKS);

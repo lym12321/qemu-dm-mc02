@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "dm-vmstate-file.h"
 
 static int temp_fd;
 
@@ -31,7 +32,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);
@@ -317,7 +318,7 @@ static void test_rejects_truncated_stream(void)
     save_state(&source);
     g_assert_cmpint(fstat(temp_fd, &statbuf), ==, 0);
     g_assert_cmpint(statbuf.st_size, >, 2);
-    g_assert_cmpint(ftruncate(temp_fd, statbuf.st_size - 2), ==, 0);
+    dm_test_truncate(temp_fd, statbuf.st_size - 2);
 
     init_destination_config(&restored, true, DM_MC02_BMI088_SIGNAL_ACCEL);
     g_assert_cmpint(load_state(&restored), !=, 0);

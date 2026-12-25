@@ -1,5 +1,6 @@
 #include "qemu/osdep.h"
 #include "hw/arm/dm_mc02_bmi088.h"
+#include "hw/arm/dm_mc02_bmi088_irq.h"
 #include "hw/arm/dm_mc02_bmi088_timing.h"
 
 #include <math.h>
@@ -104,6 +105,34 @@ static bool dm_mc02_bmi088_powered(const DmMc02Bmi088 *bmi)
                (bmi->regs[0x7d] & 0x04) != 0;
     }
     return (bmi->regs[0x11] & 0xa0) == 0;
+}
+
+void dm_mc02_bmi088_set_irq_callback(DmMc02Bmi088 *bmi,
+                                      DmMc02Bmi088IrqFn callback,
+                                      void *opaque)
+{
+    bmi->irq = callback;
+    bmi->irq_opaque = opaque;
+    bmi088_sync_irq(bmi, true);
+}
+
+uint64_t dm_mc02_bmi088_drdy_period_ns(const DmMc02Bmi088 *bmi)
+{
+    if (!dm_mc02_bmi088_powered(bmi) || !bmi088_drdy_mask(bmi)) {
+        return 0;
+    }
+    return bmi->accel ? dm_mc02_bmi088_accel_period_ns(bmi->regs[0x40] & 0xf) :
+                        dm_mc02_bmi088_gyro_period_ns(bmi->regs[0x10] & 0xf);
+}
+
+void dm_mc02_bmi088_expire_drdy(DmMc02Bmi088 *bmi, uint64_t now_ns)
+{
+    if (!bmi->accel && bmi->gyro_drdy_clear_time_ns &&
+        now_ns >= bmi->gyro_drdy_clear_time_ns) {
+        bmi->gyro_drdy_clear_time_ns = 0;
+        bmi->regs[0x0a] &= ~0x80;
+        bmi088_sync_irq(bmi, false);
+    }
 }
 
 static void dm_mc02_bmi088_fifo_drop_frame(DmMc02Bmi088 *bmi)
@@ -325,9 +354,22 @@ void dm_mc02_bmi088_reset(DmMc02Bmi088 *bmi)
     bmi->regs[0x00] = accel ? 0x1e : 0x0f;
     if (accel) {
         bmi->regs[0x17] = 0x40;
+        bmi->regs[0x40] = 0xa8;
+        bmi->regs[0x41] = 1;
+        bmi->regs[0x7c] = 3;
+        dm_mc02_bmi088_signal_set_full_scale(
+            &bmi->signal, dm_mc02_bmi088_accel_range(bmi->regs[0x41]));
+        dm_mc02_bmi088_signal_set_odr_period(
+            &bmi->signal, dm_mc02_bmi088_accel_period_ns(bmi->regs[0x40] & 0xf));
         dm_mc02_bmi088_set_temperature_reg(bmi,
                                             bmi->signal.temperature_c);
+    } else {
+        bmi->regs[0x10] = 0x80;
+        bmi->regs[0x16] = 0x0f;
+        dm_mc02_bmi088_signal_set_odr_period(
+            &bmi->signal, dm_mc02_bmi088_gyro_period_ns(0));
     }
+    bmi088_sync_irq(bmi, true);
     dm_mc02_bmi088_notify_source_change(bmi);
 }
 
@@ -469,7 +511,9 @@ bool dm_mc02_bmi088_sample(DmMc02Bmi088 *bmi,
                            uint64_t now_ns)
 {
     float filtered[DM_MC02_BMI088_SIGNAL_AXES];
+    unsigned int_status = bmi->accel ? 0x1d : 0x0a;
 
+    dm_mc02_bmi088_expire_drdy(bmi, now_ns);
     if (!dm_mc02_bmi088_powered(bmi)) {
         return false;
     }
@@ -498,7 +542,7 @@ bool dm_mc02_bmi088_sample(DmMc02Bmi088 *bmi,
             dm_mc02_bmi088_fifo_push(bmi, fifo_frame,
                                      sizeof(fifo_frame), sample_sequence);
         }
-        bmi->regs[0x03] |= 1u << 7;
+        bmi->regs[0x03] |= 0x80;
     } else {
         uint8_t fifo_frame[8] = { 0 };
 
@@ -510,19 +554,32 @@ bool dm_mc02_bmi088_sample(DmMc02Bmi088 *bmi,
             dm_mc02_bmi088_fifo_push(bmi, fifo_frame,
                                      sizeof(fifo_frame), sample_sequence);
         }
-        bmi->regs[0x0a] |= 1u << 7;
         bmi->gyro_drdy_clear_time_ns = now_ns + 300 * 1000;
     }
+    /* Sensor time can advance by a full period within one virtual tick.
+     * End the previous pulse before publishing another accepted sample. */
+    if (bmi->regs[int_status] & 0x80) {
+        bmi->regs[int_status] &= ~0x80;
+        bmi088_sync_irq(bmi, false);
+    }
+    bmi->regs[int_status] |= 0x80;
+    bmi088_sync_irq(bmi, false);
     dm_mc02_bmi088_notify_source_change(bmi);
     return true;
 }
 
 static uint8_t dm_mc02_bmi088_read_reg_internal(DmMc02Bmi088 *bmi,
                                                 unsigned reg,
-                                                uint64_t now_ns,
                                                 DmMc02Bmi088ReadEvent *event)
 {
     if (bmi->accel) {
+        if (reg == 0x1d) {
+            uint8_t value = bmi->regs[reg];
+
+            bmi->regs[reg] &= ~0x80;
+            bmi088_sync_irq(bmi, false);
+            return value;
+        }
         if (reg == 0x24) {
             return bmi->fifo_length;
         }
@@ -542,11 +599,6 @@ static uint8_t dm_mc02_bmi088_read_reg_internal(DmMc02Bmi088 *bmi,
             uint8_t watermark = bmi->regs[0x3d] & 0x7f;
             uint8_t frames = bmi->fifo_length / 8;
 
-            if (bmi->gyro_drdy_clear_time_ns &&
-                now_ns >= bmi->gyro_drdy_clear_time_ns) {
-                bmi->regs[reg] &= ~(1u << 7);
-                value &= ~(1u << 7);
-            }
             if (bmi->fifo_overrun ||
                 (watermark && frames > watermark)) {
                 value |= 1u << 4;
@@ -557,8 +609,9 @@ static uint8_t dm_mc02_bmi088_read_reg_internal(DmMc02Bmi088 *bmi,
             return dm_mc02_bmi088_fifo_read(bmi, event);
         }
     }
-    if (bmi->accel && reg >= 0x12 && reg <= 0x17) {
-        bmi->regs[0x03] &= ~(1u << 7);
+    if (bmi->accel && reg >= 0x12 && reg <= 0x17 && (bmi->regs[0x03] & 0x80)) {
+        bmi->regs[0x03] &= ~0x80;
+        bmi088_sync_irq(bmi, false);
     }
     return bmi->regs[reg];
 }
@@ -575,12 +628,14 @@ uint8_t dm_mc02_bmi088_read_reg(DmMc02Bmi088 *bmi, unsigned reg,
         (!bmi->accel && reg >= 0x02 && reg <= 0x07)) {
         event->raw_sample_sequence = bmi->sample_sequence;
     }
-    return dm_mc02_bmi088_read_reg_internal(bmi, reg, now_ns, event);
+    dm_mc02_bmi088_expire_drdy(bmi, now_ns);
+    return dm_mc02_bmi088_read_reg_internal(bmi, reg, event);
 }
 
 void dm_mc02_bmi088_write_reg(DmMc02Bmi088 *bmi, unsigned reg, uint8_t value)
 {
-    if (reg >= ARRAY_SIZE(bmi->regs)) {
+    if (reg >= ARRAY_SIZE(bmi->regs) ||
+        (bmi->accel ? (reg == 0x03 || reg == 0x1d) : reg == 0x0a)) {
         return;
     }
     if (bmi->accel && dm_mc02_bmi088_fifo_enabled(bmi)) {
@@ -602,8 +657,10 @@ void dm_mc02_bmi088_write_reg(DmMc02Bmi088 *bmi, unsigned reg, uint8_t value)
         if (!dm_mc02_bmi088_powered(bmi)) {
             if (bmi->accel) {
                 bmi->regs[0x03] &= ~(1u << 7);
+                bmi->regs[0x1d] &= ~0x80;
             } else {
                 bmi->regs[0x0a] &= ~(1u << 7);
+                bmi->gyro_drdy_clear_time_ns = 0;
             }
         }
     }
@@ -638,6 +695,7 @@ void dm_mc02_bmi088_write_reg(DmMc02Bmi088 *bmi, unsigned reg, uint8_t value)
         dm_mc02_bmi088_reset(bmi);
         return;
     }
+    bmi088_sync_irq(bmi, false);
     dm_mc02_bmi088_notify_source_change(bmi);
 }
 

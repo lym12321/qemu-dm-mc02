@@ -673,12 +673,17 @@ static void mmio_after_write(void *opaque)
     capture->after_value = ldl_le_p(capture->regs + capture->watched);
 }
 
-static void mmio_stream_enabled(void *opaque, unsigned stream, uint32_t cr)
+static void mmio_stream_enabled(void *opaque, DmMc02Dma *dma,
+                                unsigned stream, uint32_t cr,
+                                uint32_t request, hwaddr addr)
 {
     MmioHookCapture *capture = opaque;
 
     capture->enabled_calls++;
     capture->enabled_step = ++capture->sequence;
+    g_assert_true(capture->regs == dma->regs);
+    g_assert_cmpuint(request, ==, 0);
+    g_assert_cmphex(addr, ==, 0);
     g_assert_cmpuint(stream, ==, 0);
     g_assert_cmphex(cr, ==, 1);
     g_assert_cmphex(ldl_le_p(capture->regs + TEST_STREAM0), ==, cr);
@@ -759,7 +764,7 @@ static void test_mmio_hooks(gconstpointer data)
 
         capture.watched = TEST_STREAM0;
         dm_mc02_dma_set_stream_enabled_callback(
-            &dma, mmio_stream_enabled, &capture);
+            &dma, &mux, mmio_stream_enabled, &capture);
         write_reg(&dma, TEST_STREAM0, 1, 4);
         g_assert_cmpuint(capture.enabled_calls, ==, 1);
         g_assert_cmpuint(capture.before_calls, ==, 7);

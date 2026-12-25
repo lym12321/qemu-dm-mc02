@@ -11,6 +11,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include "dm-vmstate-file.h"
 
 extern unsigned dm_mc02_spi_sync_calls;
 
@@ -25,7 +26,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);
@@ -59,9 +60,9 @@ static int load_state(DmMc02Spi *state)
 static void prepare_source(DmMc02Spi *state)
 {
     memset(state, 0, sizeof(*state));
-    state->cr1 = UINT32_C(0x00000001);
+    state->cr1 = UINT32_C(0x00000201);
     state->cr2 = UINT32_C(0x00001234);
-    state->cfg1 = UINT32_C(0x11223344);
+    state->cfg1 = UINT32_C(0x1122c344);
     state->cfg2 = UINT32_C(0x55667788);
     state->transfer_remaining = UINT32_C(0x0234);
     state->rx = UINT8_C(0xa5);
@@ -82,6 +83,7 @@ static void test_round_trip_restores_spi_state(void)
     DmMc02Spi restored;
 
     prepare_source(&source);
+    source.ier = 8;
     save_state(&source);
 
     memset(&restored, 0, sizeof(restored));
@@ -93,6 +95,7 @@ static void test_round_trip_restores_spi_state(void)
     g_assert_cmpint(load_state(&restored), ==, 0);
 
     g_assert_cmpuint(restored.cr1, ==, source.cr1);
+    g_assert_cmpuint(restored.ier, ==, source.ier);
     g_assert_cmpuint(restored.cr2, ==, source.cr2);
     g_assert_cmpuint(restored.cfg1, ==, source.cfg1);
     g_assert_cmpuint(restored.cfg2, ==, source.cfg2);

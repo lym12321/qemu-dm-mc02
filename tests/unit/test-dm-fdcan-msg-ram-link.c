@@ -2,13 +2,13 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "hw/arm/dm_mc02_fdcan_msg_ram_link.h"
+#include "dm-vmstate-file.h"
 #include "migration/migration.h"
 #include "migration/qemu-file-types.h"
 #include "migration/qemu-file.h"
 #include "migration/savevm.h"
 #include "qemu/module.h"
 #include "io/channel-file.h"
-
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -56,7 +56,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);

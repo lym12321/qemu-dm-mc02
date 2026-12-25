@@ -10,20 +10,23 @@
 #define SPI_CFG1             0x08
 #define SPI_CFG2             0x0c
 #define SPI_IER              0x10
-#define SPI_IFCR             0x18
 #define SPI_SR               0x14
+#define SPI_IFCR             0x18
 #define SPI_TXDR             0x20
 #define SPI_RXDR             0x30
 #define SPI_SR_RXP           (1u << 0)
 #define SPI_SR_TXP           (1u << 1)
+#define SPI_SR_DXP           (1u << 2)
 #define SPI_SR_EOT           (1u << 3)
+#define SPI_IER_MASK         0x7ffu
 #define SPI_IFCR_EOTC        (1u << 3)
 #define SPI_CR1_SPE          (1u << 0)
+#define SPI_CR1_CSTART       (1u << 9)
 #define SPI_CR2_TSIZE_MASK   0xffffu
+#define SPI_CFG1_RXDMAEN     (1u << 14)
+#define SPI_CFG1_TXDMAEN     (1u << 15)
 #define DM_MC02_SPI_DMA_BATCH_MAX 32
-#define SPI_CR1_CSTART (1u << 9)
 #define SPI_CR1_CSUSP (1u << 10)
-#define SPI_CFG1_TXDMAEN (1u << 15)
 #define SPI_CFG2_MASTER (1u << 22)
 #define SPI_CFG2_LSBFRST (1u << 23)
 #define SPI_CFG2_CPHA (1u << 24)
@@ -38,9 +41,33 @@ static uint32_t spi_wire_status(const DmMc02Spi *s);
 static uint64_t spi_wire_delay(const DmMc02Spi *s, unsigned half_cycles);
 static void spi_wire_sync(DmMc02Spi *s, uint64_t timestamp_ns);
 
-static uint32_t dm_mc02_spi_dma_reg(const DmMc02Dma *dma, hwaddr offset)
+static uint32_t dm_mc02_spi_status(const DmMc02Spi *s)
 {
-    return ldl_le_p(dma->regs + offset);
+    return SPI_SR_TXP | (s->rx_valid ? SPI_SR_RXP | SPI_SR_DXP : 0) |
+           (s->eot ? SPI_SR_EOT : 0);
+}
+
+static void dm_mc02_spi_update_irq(DmMc02Spi *s)
+{
+    if (s->wire_timer) {
+        spi_wire_irq(s);
+        return;
+    }
+    qemu_set_irq(s->irq, (s->cr1 & SPI_CR1_SPE) &&
+                 (s->ier & dm_mc02_spi_status(s)));
+}
+
+void dm_mc02_spi_set_irq(DmMc02Spi *spi, qemu_irq irq)
+{
+    spi->irq = irq;
+    dm_mc02_spi_update_irq(spi);
+}
+
+static bool dm_mc02_spi_tx_enabled(const DmMc02Spi *s)
+{
+    return (s->cr1 & (SPI_CR1_SPE | SPI_CR1_CSTART)) ==
+               (SPI_CR1_SPE | SPI_CR1_CSTART) &&
+           (s->cfg1 & SPI_CFG1_TXDMAEN);
 }
 
 static DmMc02SpiTarget *dm_mc02_spi_selected_target(DmMc02Spi *s)
@@ -70,7 +97,7 @@ static bool dm_mc02_spi_dma_request(DmMc02Spi *s,
         return false;
     }
     if (s->dma_endpoint_enabled) {
-        endpoint = (channel == &s->dma_tx || channel == &s->dma_tx_alternate) ?
+        endpoint = channel == &s->dma_tx ?
                    &s->tx_endpoint :
                    channel == &s->dma_rx ? &s->rx_endpoint : NULL;
         if (!endpoint) {
@@ -94,28 +121,28 @@ static bool dm_mc02_spi_dma_request(DmMc02Spi *s,
 
 static bool dm_mc02_spi_dma_tx_pending(const DmMc02Spi *s)
 {
-    hwaddr base;
-    uint32_t cr;
-    uint32_t ndtr;
-
-    if (!s->dma_tx.dma) {
-        return false;
-    }
-    base = DM_MC02_DMA_STREAM_BASE +
-           s->dma_tx.stream * DM_MC02_DMA_STREAM_STRIDE;
-    cr = dm_mc02_spi_dma_reg(s->dma_tx.dma, base + DM_MC02_DMA_SxCR);
-    ndtr = dm_mc02_spi_dma_reg(s->dma_tx.dma, base + DM_MC02_DMA_SxNDTR);
-    return (cr & 1u) && (ndtr & 0xffffu);
+    return s->dma_tx.dma &&
+           dm_mc02_dma_has_pending_request(s->dma_tx.dma,
+                                           s->dma_tx.dmamux,
+                                           s->dma_tx.request_id,
+                                           s->dma_tx.peripheral_addr);
 }
 
-static void dm_mc02_spi_arm_dma_tx_timer(DmMc02Spi *s, uint64_t deadline_ns)
+static void dm_mc02_spi_schedule_tx(DmMc02Spi *s)
 {
-    if (!s) {
+    uint64_t now;
+
+    if (!dm_mc02_spi_tx_enabled(s) || !dm_mc02_spi_dma_tx_pending(s)) {
+        s->dma_tx_next_ns = 0;
+        if (s->dma_tx_timer) {
+            timer_del(s->dma_tx_timer);
+        }
         return;
     }
-    s->dma_tx_next_ns = deadline_ns;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->dma_tx_next_ns = now < INT64_MAX ? now + 1 : INT64_MAX;
     if (s->dma_tx_timer) {
-        timer_mod(s->dma_tx_timer, deadline_ns);
+        timer_mod(s->dma_tx_timer, s->dma_tx_next_ns);
     }
 }
 
@@ -131,19 +158,15 @@ static void dm_mc02_spi_dma_tx_tick(void *opaque)
     for (batch = 0; batch < MIN(DM_MC02_SPI_DMA_BATCH_MAX,
                                 s->dma_batch_limit ? s->dma_batch_limit : 1);
          ++batch) {
-        if (!dm_mc02_spi_dma_request(s, &s->dma_tx)) {
-            break;
+        if (!dm_mc02_spi_tx_enabled(s) ||
+            !dm_mc02_spi_dma_request(s, &s->dma_tx)) {
+            return;
         }
         if (!dm_mc02_spi_dma_tx_pending(s)) {
             break;
         }
     }
-    if (dm_mc02_spi_dma_tx_pending(s)) {
-        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        uint64_t deadline = now < INT64_MAX ? now + 1 : INT64_MAX;
-
-        dm_mc02_spi_arm_dma_tx_timer(s, deadline);
-    }
+    dm_mc02_spi_schedule_tx(s);
 }
 
 static void dm_mc02_spi_process_tx_byte(DmMc02Spi *s, uint8_t value,
@@ -157,11 +180,14 @@ static void dm_mc02_spi_process_tx_byte(DmMc02Spi *s, uint8_t value,
     if (s->transfer_remaining) {
         s->transfer_remaining--;
     }
-    if (!s->transfer_remaining) {
+    if (!s->transfer_remaining &&
+        (s->cr2 & SPI_CR2_TSIZE_MASK)) {
         s->eot = true;
+        s->cr1 &= ~SPI_CR1_CSTART;
     }
     /* A completed SPI data frame is the peripheral-side RX event. */
-    (void)dm_mc02_spi_dma_request(s, &s->dma_rx);
+    dm_mc02_spi_dma_rx_stream_enabled(s);
+    dm_mc02_spi_update_irq(s);
 }
 
 static bool dm_mc02_spi_dma_endpoint_write(void *opaque, const uint8_t *data,
@@ -189,6 +215,7 @@ static bool dm_mc02_spi_dma_endpoint_read(void *opaque, uint8_t *data,
     }
     data[0] = s->rx_valid ? s->rx : 0;
     s->rx_valid = false;
+    dm_mc02_spi_update_irq(s);
     return true;
 }
 
@@ -220,6 +247,7 @@ static void dm_mc02_spi_dma_endpoint_read_commit(void *opaque)
         s->rx_valid = false;
     }
     s->rx_dma_reserved = false;
+    dm_mc02_spi_update_irq(s);
 }
 
 static void dm_mc02_spi_dma_endpoint_read_abort(void *opaque)
@@ -251,11 +279,7 @@ static uint64_t dm_mc02_spi_read(void *opaque, hwaddr offset, unsigned size)
     case SPI_IER:
         return s->ier;
     case SPI_SR:
-        if (s->wire_timer) {
-            return spi_wire_status(s);
-        }
-        return SPI_SR_TXP | (s->rx_valid ? SPI_SR_RXP : 0) |
-               (s->eot ? SPI_SR_EOT : 0);
+        return s->wire_timer ? spi_wire_status(s) : dm_mc02_spi_status(s);
     case SPI_RXDR:
         if (s->rx_valid) {
             uint32_t value = s->wire_timer ? s->timed_rx : s->rx;
@@ -265,7 +289,7 @@ static uint64_t dm_mc02_spi_read(void *opaque, hwaddr offset, unsigned size)
              * read consume it. */
             if (!s->rx_dma_reserved) {
                 s->rx_valid = false;
-                if (s->wire_timer) { spi_wire_irq(s); }
+                dm_mc02_spi_update_irq(s);
             }
             return value;
         }
@@ -344,34 +368,40 @@ static void dm_mc02_spi_write(void *opaque, hwaddr offset, uint64_t value,
     }
     switch (offset) {
     case SPI_CR1:
-        if ((value & SPI_CR1_SPE) && !(s->cr1 & SPI_CR1_SPE)) {
-            /* CR2.TSIZE is programmed immediately before CSTART by the HAL. */
+        if (!(value & SPI_CR1_SPE)) {
+            value &= ~SPI_CR1_CSTART;
+            s->eot = false;
+            s->transfer_remaining = 0;
+            s->rx_valid = false;
+            s->rx_dma_reserved = false;
+        } else if ((value & SPI_CR1_CSTART) && !(s->cr1 & SPI_CR1_CSTART)) {
+            /* HAL arms both streams before starting the master clock. */
             s->eot = false;
             s->transfer_remaining = s->cr2 & SPI_CR2_TSIZE_MASK;
         }
         s->cr1 = value;
+        dm_mc02_spi_schedule_tx(s);
+        dm_mc02_spi_update_irq(s);
         break;
     case SPI_CR2:
         s->cr2 = value;
         break;
     case SPI_CFG1:
         s->cfg1 = value;
+        dm_mc02_spi_schedule_tx(s);
+        dm_mc02_spi_dma_rx_stream_enabled(s);
         break;
     case SPI_CFG2:
         s->cfg2 = value;
         break;
+    case SPI_IER:
+        /* RX DMA completion can enable EOTIE after the last clock edge. */
+        s->ier = value & SPI_IER_MASK;
+        dm_mc02_spi_update_irq(s);
+        break;
     case SPI_TXDR:
-        /* A guest write to TXDR is the SPI TX-ready event in this narrow
-         * model.  DMA itself is guarded so its endpoint callback cannot kick
-         * a second TX request recursively. */
-        if (!s->dma_request_active &&
-            dm_mc02_spi_dma_request(s, &s->dma_tx)) {
-            if (dm_mc02_spi_dma_tx_pending(s)) {
-                uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-                uint64_t deadline = now < INT64_MAX ? now + 1 : INT64_MAX;
-
-                dm_mc02_spi_arm_dma_tx_timer(s, deadline);
-            }
+        if ((s->cr1 & (SPI_CR1_SPE | SPI_CR1_CSTART)) !=
+            (SPI_CR1_SPE | SPI_CR1_CSTART)) {
             break;
         }
         /* The wire device sees one byte per data frame, in little-endian
@@ -390,9 +420,8 @@ static void dm_mc02_spi_write(void *opaque, hwaddr offset, uint64_t value,
     case SPI_IFCR:
         if (value & SPI_IFCR_EOTC) {
             s->eot = false;
+            dm_mc02_spi_update_irq(s);
         }
-        s->rx_valid = false;
-        s->rx_dma_reserved = false;
         break;
     default:
         (void)size;
@@ -456,6 +485,7 @@ void dm_mc02_spi_reset(DmMc02Spi *spi)
     spi->cr2 = 0;
     spi->cfg1 = spi->wire_timer ? 0x00070007 : 0;
     spi->cfg2 = 0;
+    spi->ier = 0;
     spi->transfer_remaining = 0;
     spi->selected_mask = 0;
     spi->rx = 0;
@@ -463,9 +493,9 @@ void dm_mc02_spi_reset(DmMc02Spi *spi)
     spi->rx_dma_reserved = false;
     spi->rx_dma_reserved_value = 0;
     spi->eot = false;
+    dm_mc02_spi_update_irq(spi);
     spi->dma_tx_next_ns = 0;
     spi->dma_request_active = false;
-    spi->ier = 0;
     spi->tx_count = spi->tx_head = 0;
     spi->shifting = spi->mosi_level = spi->tx_complete = false;
     spi->wire_next_ns = 0;
@@ -491,6 +521,7 @@ void dm_mc02_spi_sync_runtime(DmMc02Spi *spi)
     /* Recursive request protection is an execution-local guard, not guest
      * state.  Never let a snapshot restore leave the peripheral wedged. */
     spi->dma_request_active = false;
+    dm_mc02_spi_update_irq(spi);
     if (!spi->dma_tx_timer) {
         return;
     }
@@ -535,6 +566,7 @@ void dm_mc02_spi_select_mask(DmMc02Spi *spi, uint32_t selected_mask)
     spi->selected_mask = selected_mask;
     spi->rx_valid = false;
     spi->rx_dma_reserved = false;
+    dm_mc02_spi_update_irq(spi);
     for (unsigned i = 0; i < DM_MC02_SPI_MAX_TARGETS; ++i) {
         DmMc02SpiTarget *target = &spi->targets[i];
 
@@ -567,11 +599,34 @@ void dm_mc02_spi_set_dma_endpoint(DmMc02Spi *spi, bool enabled)
 
 void dm_mc02_spi_dma_rx_stream_enabled(DmMc02Spi *spi)
 {
-    if (!spi || !spi->rx_valid || !spi->dma_rx.dma ||
-        !spi->dma_rx.dmamux) {
-        return;
+    if (spi && spi->rx_valid && (spi->cfg1 & SPI_CFG1_RXDMAEN)) {
+        dm_mc02_spi_dma_request(spi, &spi->dma_rx);
     }
-    (void)dm_mc02_spi_dma_request(spi, &spi->dma_rx);
+}
+
+bool dm_mc02_spi_dma_stream_matches(const DmMc02Spi *spi,
+                                     const DmMc02Dma *dma,
+                                     uint32_t request_id, hwaddr addr,
+                                     bool tx)
+{
+    const DmMc02SpiDmaChannel *channel;
+
+    if (!spi) {
+        return false;
+    }
+    channel = tx ? &spi->dma_tx : &spi->dma_rx;
+    return dma && dma->dmamux && channel->dmamux == dma->dmamux &&
+           channel->request_id == request_id &&
+           channel->peripheral_addr == addr;
+}
+
+void dm_mc02_spi_dma_tx_stream_enabled(DmMc02Spi *spi)
+{
+    if (spi->wire_timer) {
+        spi_wire_kick(spi, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    } else {
+        dm_mc02_spi_schedule_tx(spi);
+    }
 }
 
 static unsigned spi_wire_bits(const DmMc02Spi *s)
@@ -692,30 +747,25 @@ static DmMc02DmaEndpointResult spi_wire_dma_write(
 
 static void spi_wire_fill(DmMc02Spi *s, uint64_t timestamp_ns)
 {
-    const DmMc02SpiDmaChannel *channels[] = { &s->dma_tx, &s->dma_tx_alternate };
+    const DmMc02SpiDmaChannel *c = &s->dma_tx;
 
-    if (!(s->cfg1 & SPI_CFG1_TXDMAEN) || s->dma_request_active) {
+    if (!(s->cfg1 & SPI_CFG1_TXDMAEN) || s->dma_request_active ||
+        !c->dma || !c->dmamux) {
         return;
     }
     s->dma_request_active = true;
     for (unsigned beat = 0;
          beat < s->tx_fifo_bytes && (spi_wire_status(s) & SPI_SR_TXP);
          ++beat) {
-        bool moved = false;
         if ((s->cr2 & SPI_CR2_TSIZE_MASK) &&
             s->tx_count + s->shifting >= s->transfer_remaining) {
             break;
         }
-        for (unsigned i = 0; i < G_N_ELEMENTS(channels); ++i) {
-            const DmMc02SpiDmaChannel *c = channels[i];
-            if (c->dma && c->dmamux && dm_mc02_dma_request_endpoint(
-                    c->dma, c->dmamux, c->request_id, c->peripheral_addr,
-                    &s->tx_endpoint, timestamp_ns)) {
-                moved = true;
-                break;
-            }
+        if (!dm_mc02_dma_request_endpoint(c->dma, c->dmamux, c->request_id,
+                                           c->peripheral_addr, &s->tx_endpoint,
+                                           timestamp_ns)) {
+            break;
         }
-        if (!moved) { break; }
     }
     s->dma_request_active = false;
 }
@@ -865,20 +915,4 @@ void dm_mc02_spi_sync_mosi(DmMc02Spi *s, uint64_t timestamp_ns)
         timer_del(s->wire_timer);
         spi_wire_tick(s);
     }
-}
-
-void dm_mc02_spi_set_irq(DmMc02Spi *s, qemu_irq irq)
-{
-    s->irq = irq;
-    spi_wire_irq(s);
-}
-
-void dm_mc02_spi_set_alternate_tx_dma(DmMc02Spi *s, const DmMc02SpiDmaChannel *c)
-{
-    s->dma_tx_alternate = c ? *c : (DmMc02SpiDmaChannel) { 0 };
-}
-
-void dm_mc02_spi_dma_tx_stream_enabled(DmMc02Spi *s)
-{
-    spi_wire_kick(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }

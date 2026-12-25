@@ -1,6 +1,7 @@
 /* Component-only VMState for the board-independent BMI088 sensor model. */
 #include "qemu/osdep.h"
 #include "hw/arm/dm_mc02_bmi088.h"
+#include "hw/arm/dm_mc02_bmi088_irq.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file.h"
 
@@ -107,7 +108,7 @@ static bool bmi088_fifo_frame_length_valid(const DmMc02Bmi088 *state)
     return false;
 }
 
-static int dm_mc02_bmi088_post_load(void *opaque, int version_id)
+static int bmi088_validate(void *opaque, int version_id)
 {
     DmMc02Bmi088 *state = opaque;
     uint16_t capacity = state->accel ? DM_MC02_BMI_ACCEL_FIFO_CAPACITY :
@@ -140,6 +141,15 @@ static int dm_mc02_bmi088_post_load(void *opaque, int version_id)
             return -EINVAL;
         }
     }
+    return 0;
+}
+
+static int dm_mc02_bmi088_post_load(void *opaque, int version_id)
+{
+    if (bmi088_validate(opaque, version_id)) {
+        return -EINVAL;
+    }
+    bmi088_sync_irq(opaque, true);
     return 0;
 }
 
@@ -178,37 +188,47 @@ static const VMStateDescription vmstate_dm_mc02_bmi088_signal = {
     },
 };
 
+static const VMStateField bmi088_fields[] = {
+    VMSTATE_UINT8_ARRAY(regs, DmMc02Bmi088, sizeof(((DmMc02Bmi088 *)0)->regs)),
+    VMSTATE_STRUCT(signal, DmMc02Bmi088, 0,
+                   vmstate_dm_mc02_bmi088_signal,
+                   DmMc02Bmi088Signal),
+    VMSTATE_UINT8_ARRAY(fifo, DmMc02Bmi088,
+                        DM_MC02_BMI_ACCEL_FIFO_CAPACITY),
+    VMSTATE_UINT64_ARRAY(fifo_sequence, DmMc02Bmi088,
+                         DM_MC02_BMI_ACCEL_FIFO_CAPACITY),
+    VMSTATE_UINT16(fifo_head, DmMc02Bmi088),
+    VMSTATE_UINT16(fifo_length, DmMc02Bmi088),
+    VMSTATE_UINT8(fifo_read_progress, DmMc02Bmi088),
+    VMSTATE_UINT8(fifo_read_frame_length, DmMc02Bmi088),
+    VMSTATE_UINT8(fifo_read_kind, DmMc02Bmi088),
+    VMSTATE_UINT64(fifo_read_sequence, DmMc02Bmi088),
+    VMSTATE_UINT8(fifo_downsample_count, DmMc02Bmi088),
+    VMSTATE_UINT16(fifo_skipped_frames, DmMc02Bmi088),
+    VMSTATE_BOOL(fifo_sensortime_pending, DmMc02Bmi088),
+    VMSTATE_BOOL(fifo_overrun, DmMc02Bmi088),
+    VMSTATE_UINT64(sample_sequence, DmMc02Bmi088),
+    VMSTATE_UINT64(gyro_drdy_clear_time_ns, DmMc02Bmi088),
+    VMSTATE_END_OF_LIST()
+};
+
 const VMStateDescription vmstate_dm_mc02_bmi088 = {
     .name = "dm-mc02-bmi088",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = bmi088_validate,
+    .fields = bmi088_fields,
+};
+
+static const VMStateDescription bmi088_standalone = {
+    .name = "dm-mc02-bmi088",
+    .version_id = 1,
+    .minimum_version_id = 1,
     .post_load = dm_mc02_bmi088_post_load,
-    .fields = (VMStateField[]) {
-        VMSTATE_UINT8_ARRAY(regs, DmMc02Bmi088, sizeof(((DmMc02Bmi088 *)0)->regs)),
-        VMSTATE_STRUCT(signal, DmMc02Bmi088, 0,
-                       vmstate_dm_mc02_bmi088_signal,
-                       DmMc02Bmi088Signal),
-        VMSTATE_UINT8_ARRAY(fifo, DmMc02Bmi088,
-                            DM_MC02_BMI_ACCEL_FIFO_CAPACITY),
-        VMSTATE_UINT64_ARRAY(fifo_sequence, DmMc02Bmi088,
-                             DM_MC02_BMI_ACCEL_FIFO_CAPACITY),
-        VMSTATE_UINT16(fifo_head, DmMc02Bmi088),
-        VMSTATE_UINT16(fifo_length, DmMc02Bmi088),
-        VMSTATE_UINT8(fifo_read_progress, DmMc02Bmi088),
-        VMSTATE_UINT8(fifo_read_frame_length, DmMc02Bmi088),
-        VMSTATE_UINT8(fifo_read_kind, DmMc02Bmi088),
-        VMSTATE_UINT64(fifo_read_sequence, DmMc02Bmi088),
-        VMSTATE_UINT8(fifo_downsample_count, DmMc02Bmi088),
-        VMSTATE_UINT16(fifo_skipped_frames, DmMc02Bmi088),
-        VMSTATE_BOOL(fifo_sensortime_pending, DmMc02Bmi088),
-        VMSTATE_BOOL(fifo_overrun, DmMc02Bmi088),
-        VMSTATE_UINT64(sample_sequence, DmMc02Bmi088),
-        VMSTATE_UINT64(gyro_drdy_clear_time_ns, DmMc02Bmi088),
-        VMSTATE_END_OF_LIST()
-    },
+    .fields = bmi088_fields,
 };
 
 const VMStateDescription *dm_mc02_bmi088_vmstate(void)
 {
-    return &vmstate_dm_mc02_bmi088;
+    return &bmi088_standalone;
 }

@@ -42,8 +42,10 @@
 #define DM_MC02_DMA_BURST_INCR8  2u
 #define DM_MC02_DMA_BURST_INCR16 3u
 
-typedef void DmMc02DmaStreamEnabled(void *opaque, unsigned stream,
-                                    uint32_t control);
+struct DmMc02Dma;
+typedef void DmMc02DmaStreamEnabled(void *opaque, struct DmMc02Dma *dma,
+                                    unsigned stream, uint32_t cr,
+                                    uint32_t request_id, hwaddr addr);
 
 /* Board-owned synchronization around a register transaction. Hooks may
  * service other devices; the board owns any cross-device reentry guard. */
@@ -73,6 +75,7 @@ typedef struct DmMc02Dma {
     uint8_t fifo[DM_MC02_DMA_STREAM_COUNT][DM_MC02_DMA_FIFO_BYTES];
     uint8_t fifo_head[DM_MC02_DMA_STREAM_COUNT];
     uint8_t fifo_length[DM_MC02_DMA_STREAM_COUNT];
+    const struct DmMc02Dmamux *dmamux;
     DmMc02DmaStreamEnabled *stream_enabled;
     void *stream_enabled_opaque;
     /* Board-owned runtime wiring, preserved by reset and state loading. */
@@ -93,9 +96,6 @@ typedef struct DmMc02Dma {
      * example ADC1->DR and ADC12_COMMON->CDR).  Cache the endpoint key too;
      * otherwise a negative lookup for one endpoint can starve another. */
     hwaddr request_cache_peripheral_addr[128];
-    /* Generations are local to one mux; equal values in different muxes
-     * do not identify the same route table. Runtime-only, like this cache. */
-    const struct DmMc02Dmamux *request_cache_dmamux;
     uint64_t request_cache_generation;
     bool request_cache_valid;
     /* DMA status IRQs are level-sensitive.  Avoid re-entering the QEMU IRQ
@@ -114,6 +114,8 @@ typedef struct DmMc02Dmamux {
     DmMc02DmaMmioHook *before_access;
     DmMc02DmaMmioHook *after_write;
     void *mmio_hook_opaque;
+    /* Borrowed DMA1/DMA2 array on DMAMUX1. Standalone requests use state. */
+    DmMc02Dma *controllers;
 } DmMc02Dmamux;
 
 /* The H723 DMA subsystem has two stream controllers and two DMAMUX windows.
@@ -141,6 +143,10 @@ typedef struct DmMc02DmaSubsystem {
  * be an MMIO register). Only one NDTR item is moved per call. */
 bool dm_mc02_dma_request(DmMc02Dma *state, const DmMc02Dmamux *dmamux,
                          uint32_t request_id, hwaddr peripheral_addr);
+bool dm_mc02_dma_has_pending_request(DmMc02Dma *state,
+                                     const DmMc02Dmamux *dmamux,
+                                     uint32_t request_id,
+                                     hwaddr peripheral_addr);
 
 /* Same transfer with its scheduled time scoped across synchronous MMIO and
  * IRQ side effects. Nested requests restore the caller's event time. */
@@ -201,7 +207,9 @@ bool dm_mc02_dma_advance_stream(DmMc02Dma *state, unsigned stream,
  * across circular reloads. Zero denotes an unconfigured or invalid stream. */
 uint32_t dm_mc02_dma_transfer_length(const DmMc02Dma *state, unsigned stream);
 
+/* Called synchronously after EN rises. A pending RX beat may complete here. */
 void dm_mc02_dma_set_stream_enabled_callback(DmMc02Dma *state,
+                                              const DmMc02Dmamux *dmamux,
                                               DmMc02DmaStreamEnabled *callback,
                                               void *opaque);
 

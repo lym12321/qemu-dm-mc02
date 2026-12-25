@@ -2,7 +2,7 @@
  * Board-independent W25Q64 functional subset, using QEMU's SSI transport.
  * Reference: Winbond W25Q64JV Rev J (2018-03-27), pp. 24-40, 49.
  * Operations complete synchronously on CS rising; no physical busy latency,
- * protection/QE registers, continuous-read mode, or migration is modeled.
+ * protection fields, continuous-read mode, or migration is modeled.
  */
 #include "qemu/osdep.h"
 #include "hw/block/dm_w25q64.h"
@@ -17,6 +17,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(DmW25q64, DM_W25Q64)
 struct DmW25q64 {
     SSIPeripheral parent_obj;
     DmNorFlash flash;
+    bool reset_enabled;
+    bool quad_enabled;
     bool command_seen;
     bool invalid;
     bool have_data;
@@ -54,6 +56,17 @@ static int set_cs(SSIPeripheral *dev, bool high)
     if (high && s->command_seen && !s->invalid &&
         (!addressed(s->command) || s->address_bytes == 3)) {
         switch (s->command) {
+        case 0x99:
+            if (s->reset_enabled) {
+                dm_nor_flash_reset(&s->flash);
+            }
+            break;
+        case 0x31:
+            if (s->have_data && s->flash.write_enable_latch) {
+                s->quad_enabled = (s->page[0] & 2) != 0;
+                s->flash.write_enable_latch = false;
+            }
+            break;
         case 0x06:
             dm_nor_flash_write_enable(&s->flash);
             break;
@@ -80,6 +93,9 @@ static int set_cs(SSIPeripheral *dev, bool high)
             break;
         }
     }
+    if (high && s->command_seen) {
+        s->reset_enabled = s->command == 0x66 && !s->invalid;
+    }
     transaction_reset(s);
     return 0;
 }
@@ -94,8 +110,13 @@ static uint32_t transfer(SSIPeripheral *dev, uint32_t value)
         s->command_seen = true;
         s->command = value;
         switch (s->command) {
+        case 0x32: case 0x6b: case 0xeb:
+            s->invalid = !s->quad_enabled;
+            break;
+        case 0xff: /* Release continuous read mode; already idle. */
+        case 0x66: case 0x99: case 0x35: case 0x31:
         case 0x06: case 0x04: case 0x05: case 0x9f:
-        case 0x02: case 0x32: case 0x03: case 0x0b: case 0x6b: case 0xeb:
+        case 0x02: case 0x03: case 0x0b:
         case 0x20: case 0x52: case 0xd8: case 0xc7: case 0x60:
             break;
         default:
@@ -128,6 +149,13 @@ static uint32_t transfer(SSIPeripheral *dev, uint32_t value)
         return 0xff;
     }
     switch (s->command) {
+    case 0x35:
+        return s->quad_enabled ? 2 : 0;
+    case 0x31:
+        s->invalid = s->have_data;
+        s->page[0] = value;
+        s->have_data = true;
+        return 0xff;
     case 0x05:
         return dm_nor_flash_status(&s->flash);
     case 0x9f:
@@ -154,6 +182,7 @@ static void reset(DeviceState *dev)
 {
     DmW25q64 *s = DM_W25Q64(dev);
     transaction_reset(s);
+    s->reset_enabled = false;
     dm_nor_flash_reset(&s->flash);
 }
 
@@ -164,6 +193,8 @@ static void realize(SSIPeripheral *dev, Error **errp)
 
     memset(storage, 0xff, DM_W25Q64_SIZE);
     g_assert(dm_nor_flash_init(&s->flash, storage, DM_W25Q64_SIZE, 256, 4096));
+    /* Start quad-capable as on preconfigured boards. QE survives reset. */
+    s->quad_enabled = true;
     transaction_reset(s);
 }
 

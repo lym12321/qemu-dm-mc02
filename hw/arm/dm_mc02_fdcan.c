@@ -17,6 +17,8 @@
 #include "qemu/log.h"
 #include "hw/arm/dm_mc02_fdcan.h"
 
+#define FDCAN_CREL  0x000
+#define FDCAN_ENDN  0x004
 #define FDCAN_CCCR  0x018
 #define FDCAN_DBTP  0x00c
 #define FDCAN_NBTP  0x01c
@@ -46,7 +48,9 @@
 #define FDCAN_SIDFC 0x084
 #define FDCAN_TXFQS 0x0c4
 #define FDCAN_TXBAR 0x0d0
+#define FDCAN_TXBCR 0x0d4
 #define FDCAN_TXBTO 0x0d8
+#define FDCAN_TXBCF 0x0dc
 
 #define FDCAN_TXBC_NDTB_MASK 0x003f0000u
 #define FDCAN_TXBC_TFQS_SHIFT 24
@@ -54,14 +58,22 @@
 
 #define FDCAN_CCCR_INIT (1u << 0)
 #define FDCAN_CCCR_CCE  (1u << 1)
+#define FDCAN_CCCR_DAR  (1u << 6)
 #define FDCAN_IR_RF0N   (1u << 0)
 #define FDCAN_IR_RF0F   (1u << 2)
+#define FDCAN_IR_RF0L   (1u << 3)
 #define FDCAN_IR_RF1N   (1u << 4)
 #define FDCAN_IR_RF1F   (1u << 6)
+#define FDCAN_IR_RF1L   (1u << 7)
+#define FDCAN_RXFC_OVERWRITE (1u << 31)
+#define FDCAN_RXFS_LOST (1u << 25)
 #define FDCAN_IR_HPM    (1u << 8)
 #define FDCAN_IR_DRX    (1u << 19)
 #define FDCAN_IR_TC     (1u << 9)
 #define FDCAN_IR_BO     (1u << 25)
+
+#define FDCAN_RETRY_DELAY_NS UINT64_C(1000000)
+#define FDCAN_FRAME_TIME_NS UINT64_C(1000000)
 
 #define FDCAN_PSR_LEC_MASK 0x7u
 #define FDCAN_PSR_BO       (1u << 7)
@@ -121,6 +133,41 @@ static bool fdcan_in_init(const DmMc02Fdcan *s)
 }
 
 static void fdcan_flush_tx(DmMc02Fdcan *s);
+static void fdcan_schedule_retry(DmMc02Fdcan *s, bool writable);
+static void fdcan_tx_complete(DmMc02Fdcan *s,
+                              const DmMc02CanFrame *frame, bool acknowledged);
+static void transmit_element(DmMc02Fdcan *s, unsigned index,
+                             uint64_t timestamp_ns);
+static void fdcan_tx_ctrl_retry(void *opaque);
+
+static uint64_t fdcan_next_deadline(const DmMc02Fdcan *s)
+{
+    uint64_t next = 0;
+
+    for (unsigned i = 0; i < DM_MC02_FDCAN_TX_REQUEST_SIZE; ++i) {
+        uint64_t deadline = s->tx_retry_at_ns[i] ?
+                            s->tx_retry_at_ns[i] : s->tx_complete_at_ns[i];
+
+        if (deadline && (!next || deadline < next)) {
+            next = deadline;
+        }
+    }
+    return next;
+}
+
+static void fdcan_schedule_ctrl(DmMc02Fdcan *s)
+{
+    s->tx_ctrl_deadline_ns = fdcan_next_deadline(s);
+    if (!s->tx_ctrl_timer) {
+        return;
+    }
+    if (s->tx_ctrl_deadline_ns) {
+        timer_mod(s->tx_ctrl_timer, s->tx_ctrl_deadline_ns);
+    } else {
+        timer_del(s->tx_ctrl_timer);
+    }
+}
+
 static gboolean fdcan_tx_writable(void *unused, GIOCondition condition,
                                  void *opaque);
 
@@ -152,11 +199,32 @@ static void fdcan_tx_retry(void *opaque)
     fdcan_flush_tx(s);
 }
 
+static void fdcan_tx_ctrl_retry(void *opaque)
+{
+    DmMc02Fdcan *s = opaque;
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    for (unsigned i = 0; i < DM_MC02_FDCAN_TX_REQUEST_SIZE; ++i) {
+        if (s->tx_retry_at_ns[i] && now >= s->tx_retry_at_ns[i]) {
+            s->tx_retry_at_ns[i] = 0;
+            transmit_element(s, i, now);
+        } else if (s->tx_complete_at_ns[i] && now >= s->tx_complete_at_ns[i]) {
+            /* Older v4 snapshots may contain an already acknowledged slot. */
+            DmMc02CanFrame frame = { .tx_index = i };
+
+            s->tx_complete_at_ns[i] = 0;
+            fdcan_tx_complete(s, &frame, true);
+        }
+    }
+    fdcan_schedule_ctrl(s);
+}
+
 static void fdcan_schedule_retry(DmMc02Fdcan *s, bool writable)
 {
     uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    s->tx_next_ns = now < INT64_MAX - 1000000 ? now + 1000000 : INT64_MAX;
+    s->tx_next_ns = now < INT64_MAX - FDCAN_RETRY_DELAY_NS ?
+                    now + FDCAN_RETRY_DELAY_NS : INT64_MAX;
     if (writable && fdcan_watch_tx(s)) {
         if (s->tx_timer) {
             timer_del(s->tx_timer);
@@ -279,8 +347,13 @@ static void fdcan_finish_tx_slots(DmMc02Fdcan *s, uint32_t slots)
     }
 
     s->tx_pending_mask &= ~slots;
-    fdcan_store(s, FDCAN_TXBTO,
-                fdcan_load(s, FDCAN_TXBTO, 4) | slots, 4);
+    s->tx_wire_queued_mask &= ~slots;
+    for (unsigned i = 0; i < DM_MC02_FDCAN_TX_REQUEST_SIZE; ++i) {
+        if (slots & (UINT32_C(1) << i)) {
+            s->tx_retry_at_ns[i] = 0;
+            s->tx_complete_at_ns[i] = 0;
+        }
+    }
     fdcan_store(s, FDCAN_IR, fdcan_load(s, FDCAN_IR, 4) | FDCAN_IR_TC, 4);
 }
 
@@ -291,6 +364,43 @@ static void fdcan_tx_complete(DmMc02Fdcan *s,
     uint32_t index = frame->tx_index & 31u;
     uint32_t slot = UINT32_C(1) << index;
 
+    if (!acknowledged && !s->bus_off &&
+        !(fdcan_load(s, FDCAN_CCCR, 4) & FDCAN_CCCR_DAR)) {
+        uint32_t ecr = fdcan_load(s, FDCAN_ECR, 4);
+        uint32_t tec = ecr & 0xffu;
+        uint32_t next_tec = tec + 8;
+        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        fdcan_store(s, FDCAN_ECR, (ecr & ~0xffu) | MIN(next_tec, 255u), 4);
+        fdcan_store(s, FDCAN_PSR,
+                    (fdcan_load(s, FDCAN_PSR, 4) & ~FDCAN_PSR_LEC_MASK) | 3u, 4);
+        s->tx_no_ack++;
+        if (next_tec >= 256) {
+            uint32_t pending = s->tx_pending_mask;
+
+            s->bus_off = true;
+            fdcan_store(s, FDCAN_PSR,
+                        fdcan_load(s, FDCAN_PSR, 4) | FDCAN_PSR_BO, 4);
+            fdcan_store(s, FDCAN_IR,
+                        fdcan_load(s, FDCAN_IR, 4) | FDCAN_IR_BO, 4);
+            fdcan_store(s, FDCAN_CCCR,
+                        fdcan_load(s, FDCAN_CCCR, 4) | FDCAN_CCCR_INIT |
+                        FDCAN_CCCR_CCE, 4);
+            fdcan_finish_tx_slots(s, pending);
+            fdcan_store(s, FDCAN_TXBCF,
+                        fdcan_load(s, FDCAN_TXBCF, 4) | pending, 4);
+            s->tx_ctrl_deadline_ns = 0;
+            if (s->tx_ctrl_timer) {
+                timer_del(s->tx_ctrl_timer);
+            }
+            fdcan_update_irq(s);
+            return;
+        }
+        s->tx_retry_at_ns[index] = now < INT64_MAX - FDCAN_RETRY_DELAY_NS ?
+                                     now + FDCAN_RETRY_DELAY_NS : INT64_MAX;
+        fdcan_update_irq(s);
+        return;
+    }
     fdcan_finish_tx_slots(s, slot);
     if (!acknowledged) {
         uint32_t ecr = fdcan_load(s, FDCAN_ECR, 4);
@@ -335,6 +445,8 @@ static void fdcan_tx_complete(DmMc02Fdcan *s,
 error_done:
         ;
     } else if (!s->bus_off) {
+        fdcan_store(s, FDCAN_TXBTO,
+                    fdcan_load(s, FDCAN_TXBTO, 4) | slot, 4);
         /* Successful transmission lowers TEC by one in the normal error
          * active/passive state. */
         uint32_t ecr = fdcan_load(s, FDCAN_ECR, 4);
@@ -729,7 +841,10 @@ static uint32_t fdcan_rx_fifo_status(const DmMc02Fdcan *s)
 {
     uint32_t value = fdcan_load(s, FDCAN_RXF0S, 4);
 
-    value &= ~UINT32_C(0x013f3f7f);
+    value &= ~UINT32_C(0x033f3f7f);
+    if (fdcan_load(s, FDCAN_IR, 4) & FDCAN_IR_RF0L) {
+        value |= FDCAN_RXFS_LOST;
+    }
     value |= s->rx_fifo_fill & 0x7f;
     value |= (uint32_t)(s->rx_fifo_get & 0x3f) << 8;
     value |= (uint32_t)(s->rx_fifo_put & 0x3f) << 16;
@@ -743,7 +858,10 @@ static uint32_t fdcan_rx_fifo1_status(const DmMc02Fdcan *s)
 {
     uint32_t value = fdcan_load(s, FDCAN_RXF1S, 4);
 
-    value &= ~UINT32_C(0x013f3f7f);
+    value &= ~UINT32_C(0x033f3f7f);
+    if (fdcan_load(s, FDCAN_IR, 4) & FDCAN_IR_RF1L) {
+        value |= FDCAN_RXFS_LOST;
+    }
     value |= s->rx_fifo1_fill & 0x7f;
     value |= (uint32_t)(s->rx_fifo1_get & 0x3f) << 8;
     value |= (uint32_t)(s->rx_fifo1_put & 0x3f) << 16;
@@ -774,17 +892,12 @@ static uint32_t fdcan_tx_fifo_status(const DmMc02Fdcan *s)
     return value;
 }
 
-static bool send_can_wire(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
+static void send_can_wire(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
 {
     uint8_t wire[DM_MC02_CAN_WIRE_SIZE] = { 0 };
 
-    /* The chardev is an optional host wire.  Lack of a host backend must not
-     * prevent the standard QEMU CAN bus from delivering a frame. */
     if (!s->chr_enabled) {
-        return true;
-    }
-    if (!s->transceiver_powered) {
-        return true;
+        return;
     }
     stl_le_p(wire + 0, frame->can_id);
     stl_le_p(wire + 4, frame->flags);
@@ -795,15 +908,16 @@ static bool send_can_wire(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
         /* CAN data is ordered: preserve older frames and drop the newest
          * frame as a whole when the bounded queue is full. */
         s->tx_dropped++;
-        return false;
+        return;
     }
     unsigned slot = (s->tx_queue_head + s->tx_queue_count) %
                     DM_MC02_FDCAN_TX_QUEUE_SIZE;
     memcpy(s->tx_queue[slot], wire, sizeof(wire));
     s->tx_queue_offset[slot] = 0;
     s->tx_queue_count++;
+    /* A synchronous CLOSED during flush invalidates the admission. */
+    s->tx_wire_queued_mask |= UINT32_C(1) << frame->tx_index;
     fdcan_flush_tx(s);
-    return true;
 }
 
 static void transmit_element(DmMc02Fdcan *s, unsigned index,
@@ -865,7 +979,6 @@ static void transmit_element(DmMc02Fdcan *s, unsigned index,
     if (!s->transceiver_powered) {
         /* The M_CAN core may still be clocked while the external
          * transceiver is unpowered, but no frame can reach the bus. */
-        s->tx_dropped++;
         fdcan_tx_complete(s, &frame, false);
         return;
     }
@@ -890,14 +1003,17 @@ static void transmit_element(DmMc02Fdcan *s, unsigned index,
         qframe.flags |= QEMU_CAN_FRMF_BRS;
     }
     memcpy(qframe.data, frame.data, qframe.can_dlc);
-    bus_result = dm_can_bus_adapter_send(&s->can_bus, &qframe);
-    /* The fixed chardev is an optional host wire. It does not replace the
-     * standard QEMU bus and contributes ACK only under explicit policy. */
-    bool host_sent = send_can_wire(s, &frame);
-    bool host_ack = s->host_ack && host_sent && s->chr_enabled &&
-                    qemu_chr_fe_backend_open(&s->chr);
+    uint32_t slot = UINT32_C(1) << index;
 
-    fdcan_tx_complete(s, &frame, bus_result > 0 || host_ack);
+    bus_result = dm_can_bus_adapter_send(&s->can_bus, &qframe);
+    if (!(s->tx_wire_queued_mask & slot)) {
+        send_can_wire(s, &frame);
+    }
+    bool acknowledged = bus_result > 0 ||
+        (s->host_ack && (s->tx_wire_queued_mask & slot) &&
+         qemu_chr_fe_backend_open(&s->chr));
+
+    fdcan_tx_complete(s, &frame, acknowledged);
 }
 
 static void receive_frame(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
@@ -1002,12 +1118,16 @@ static void receive_frame(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
         s->rx_dropped++;
         return;
     }
-    if (*fill >= fifo_size) {
+    if (*fill >= fifo_size &&
+        !(fdcan_load(s, fifo ? FDCAN_RXF1C : FDCAN_RXF0C, 4) &
+          FDCAN_RXFC_OVERWRITE)) {
         s->rx_dropped++;
         fdcan_store(s, FDCAN_IR, fdcan_load(s, FDCAN_IR, 4) |
-                    (fifo ? FDCAN_IR_RF1F : FDCAN_IR_RF0F), 4);
+                    (fifo ? FDCAN_IR_RF1L : FDCAN_IR_RF0L), 4);
+        fdcan_update_irq(s);
         return;
     }
+    bool overwrite = *fill >= fifo_size;
     element_size = rx_fifo_element_bytes(s, fifo);
     offset = rx_base_bytes(s, fifo) + *put * element_size;
     if (!s->msg_ram || offset > s->msg_ram_size ||
@@ -1044,7 +1164,13 @@ static void receive_frame(DmMc02Fdcan *s, const DmMc02CanFrame *frame)
     memset(s->msg_ram + offset + 8, 0, element_size - 8);
     memcpy(s->msg_ram + offset + 8, frame->data, copy);
     *put = (*put + 1) % fifo_size;
-    (*fill)++;
+    if (overwrite) {
+        uint8_t *get = fifo ? &s->rx_fifo1_get : &s->rx_fifo_get;
+        *get = *put;
+        s->rx_dropped++;
+    } else if (++*fill == fifo_size) {
+        new_event |= fifo ? FDCAN_IR_RF1F : FDCAN_IR_RF0F;
+    }
     if (high_priority) {
         fdcan_set_hpms(s, (flags & CAN_FLAG_EXTENDED) != 0,
                        filter_index, fifo ? 3u : 2u,
@@ -1171,6 +1297,7 @@ static void can_event(void *opaque, QEMUChrEvent event)
 
     if (event == CHR_EVENT_CLOSED) {
         fdcan_remove_tx_watch(s);
+        s->tx_wire_queued_mask = 0;
         s->rx_wire_len = 0;
         /* A replacement stream must not start with an old partial frame. */
         s->tx_dropped += s->tx_queue_count;
@@ -1183,6 +1310,9 @@ static void can_event(void *opaque, QEMUChrEvent event)
         s->tx_next_ns = 0;
     } else if (event == CHR_EVENT_OPENED) {
         fdcan_flush_tx(s);
+        if (s->tx_ctrl_deadline_ns && s->tx_ctrl_timer) {
+            timer_mod(s->tx_ctrl_timer, s->tx_ctrl_deadline_ns);
+        }
     }
 }
 
@@ -1219,6 +1349,9 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
         size > DM_MC02_FDCAN_REGION_SIZE - offset) {
         return;
     }
+    if (offset < FDCAN_ENDN + 4) {
+        return;
+    }
     if (((offset & ~3u) == FDCAN_TXBC ||
          (offset & ~3u) == FDCAN_RXF0C ||
          (offset & ~3u) == FDCAN_RXF1C) &&
@@ -1247,6 +1380,19 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
         fdcan_update_irq(s);
         return;
     }
+    if (size == 4 && offset == FDCAN_TXBCR) {
+        uint32_t cancel = (uint32_t)value & s->tx_pending_mask;
+
+        if (!cancel) {
+            return;
+        }
+        fdcan_finish_tx_slots(s, cancel);
+        fdcan_store(s, FDCAN_TXBCF,
+                    fdcan_load(s, FDCAN_TXBCF, 4) | cancel, 4);
+        fdcan_schedule_ctrl(s);
+        fdcan_update_irq(s);
+        return;
+    }
     if (size == 4 && (offset == FDCAN_NDAT1 || offset == FDCAN_NDAT2)) {
         /* NDAT is read-only status in hardware and is cleared by writing
          * ones to the corresponding bits. */
@@ -1254,22 +1400,21 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
                     ~(uint32_t)value, 4);
         return;
     }
-    if (size == 4 && offset == FDCAN_RXF0A) {
-        refresh_sizes(s);
-        if (s->rx_fifo_size && s->rx_fifo_fill != 0 &&
-            ((uint32_t)value & 0x3f) == s->rx_fifo_get) {
-            s->rx_fifo_get = (s->rx_fifo_get + 1) % s->rx_fifo_size;
-            s->rx_fifo_fill--;
-        }
-        fdcan_store(s, offset, value, size);
-        return;
-    }
-    if (size == 4 && offset == FDCAN_RXF1A) {
-        refresh_sizes(s);
-        if (s->rx_fifo1_size && s->rx_fifo1_fill != 0 &&
-            ((uint32_t)value & 0x3f) == s->rx_fifo1_get) {
-            s->rx_fifo1_get = (s->rx_fifo1_get + 1) % s->rx_fifo1_size;
-            s->rx_fifo1_fill--;
+    if (size == 4 && (offset == FDCAN_RXF0A || offset == FDCAN_RXF1A)) {
+        bool fifo1 = offset == FDCAN_RXF1A;
+        uint8_t *get = fifo1 ? &s->rx_fifo1_get : &s->rx_fifo_get;
+        uint8_t *fill = fifo1 ? &s->rx_fifo1_fill : &s->rx_fifo_fill;
+        unsigned capacity = fifo1 ? s->rx_fifo1_size : s->rx_fifo_size;
+        unsigned index = value & 0x3f;
+
+        /* HAL skips the oldest slot when reading a full overwrite FIFO. */
+        if (index < capacity) {
+            unsigned count = (index + capacity - *get) % capacity + 1;
+
+            if (count <= *fill) {
+                *get = (index + 1) % capacity;
+                *fill -= count;
+            }
         }
         fdcan_store(s, offset, value, size);
         return;
@@ -1311,6 +1456,15 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
         s->tx_fifo_put = 0;
         s->tx_fifo_get = 0;
         s->tx_pending_mask = 0;
+        memset(s->tx_retry_at_ns, 0, sizeof(s->tx_retry_at_ns));
+        memset(s->tx_complete_at_ns, 0, sizeof(s->tx_complete_at_ns));
+        s->tx_wire_queued_mask = 0;
+        fdcan_store(s, FDCAN_TXBTO, 0, 4);
+        fdcan_store(s, FDCAN_TXBCF, 0, 4);
+        s->tx_ctrl_deadline_ns = 0;
+        if (s->tx_ctrl_timer) {
+            timer_del(s->tx_ctrl_timer);
+        }
         refresh_sizes(s);
         return;
     }
@@ -1318,9 +1472,10 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
         uint32_t old = fdcan_load(s, offset, 4);
         uint32_t next = (uint32_t)value;
 
-        if (next & FDCAN_CCCR_INIT) {
-            next |= FDCAN_CCCR_CCE;
-        } else if (s->bus_off && (old & FDCAN_CCCR_INIT)) {
+        if (!(next & FDCAN_CCCR_INIT)) {
+            next &= ~FDCAN_CCCR_CCE;
+        }
+        if (s->bus_off && (old & FDCAN_CCCR_INIT) && !(next & FDCAN_CCCR_INIT)) {
             /* Simplified recovery contract: an explicit INIT -> normal-mode
              * transition represents controller reinitialisation.  The full
              * 129 x 11 recessive-bit recovery sequence is not modelled. */
@@ -1329,14 +1484,20 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
                         fdcan_load(s, FDCAN_PSR, 4) & ~FDCAN_PSR_BO, 4);
             fdcan_store(s, FDCAN_ECR,
                         fdcan_load(s, FDCAN_ECR, 4) & ~0xffu, 4);
+            /* IR.BO signals both transitions of PSR.BO. */
+            fdcan_store(s, FDCAN_IR, fdcan_load(s, FDCAN_IR, 4) |
+                        FDCAN_IR_BO, 4);
         }
         fdcan_store(s, offset, next, 4);
+        fdcan_update_irq(s);
         return;
     }
     fdcan_store(s, offset, value, size);
     if (size == 4 && offset == FDCAN_TXBAR) {
         uint32_t pending = value;
         uint64_t timestamp_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        bool timed = fdcan_load(s, FDCAN_NBTP, 4) ||
+                     fdcan_load(s, FDCAN_DBTP, 4);
 
         if (fdcan_in_init(s)) {
             return;
@@ -1344,11 +1505,25 @@ static void dm_mc02_fdcan_write(void *opaque, hwaddr offset, uint64_t value,
         for (unsigned i = 0; i < 32; ++i) {
             if ((pending & (1u << i)) && i < s->tx_fifo_size &&
                 !(s->tx_pending_mask & (1u << i))) {
+                fdcan_store(s, FDCAN_TXBTO,
+                            fdcan_load(s, FDCAN_TXBTO, 4) &
+                            ~(UINT32_C(1) << i), 4);
+                fdcan_store(s, FDCAN_TXBCF,
+                            fdcan_load(s, FDCAN_TXBCF, 4) &
+                            ~(UINT32_C(1) << i), 4);
                 s->tx_pending_mask |= 1u << i;
                 s->tx_fifo_put = (i + 1) % s->tx_fifo_size;
-                transmit_element(s, i, timestamp_ns);
+                if (timed) {
+                    /* TXBCR can cancel until the first bus attempt. */
+                    s->tx_retry_at_ns[i] =
+                        timestamp_ns < INT64_MAX - FDCAN_FRAME_TIME_NS ?
+                        timestamp_ns + FDCAN_FRAME_TIME_NS : INT64_MAX;
+                } else {
+                    transmit_element(s, i, timestamp_ns);
+                }
             }
         }
+        fdcan_schedule_ctrl(s);
     }
     if (size == 4 && (offset == FDCAN_IE || offset == FDCAN_ILS ||
                       offset == FDCAN_ILE)) {
@@ -1372,6 +1547,8 @@ bool dm_mc02_fdcan_init(DmMc02Fdcan *state, Object *owner, const char *name,
     dm_can_bus_adapter_init(&state->can_bus);
     state->transceiver_powered = true;
     state->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fdcan_tx_retry, state);
+    state->tx_ctrl_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                        fdcan_tx_ctrl_retry, state);
     state->msg_ram = msg_ram;
     state->msg_ram_size = msg_ram_size;
     fdcan_store(state, FDCAN_XIDAM, FDCAN_EF_ID_MASK, 4);
@@ -1398,6 +1575,9 @@ void dm_mc02_fdcan_cleanup(DmMc02Fdcan *state)
     fdcan_remove_tx_watch(state);
     dm_can_bus_adapter_disconnect(&state->can_bus);
     timer_free(state->tx_timer);
+    timer_free(state->tx_ctrl_timer);
+    state->tx_ctrl_timer = NULL;
+    state->tx_ctrl_deadline_ns = 0;
     state->tx_timer = NULL;
     state->tx_next_ns = 0;
     if (!state->chr_enabled) {
@@ -1427,15 +1607,12 @@ void dm_mc02_fdcan_set_powered(DmMc02Fdcan *state, bool powered)
             uint32_t pending = state->tx_pending_mask;
 
             fdcan_remove_tx_watch(state);
-            /* A transceiver power cut cannot complete a bus transaction, but
-             * the controller must not leave guest-visible TX requests stuck
-             * forever.  Complete each request as a coarse no-ACK error. */
-            for (unsigned i = 0; i < 32; ++i) {
-                if (pending & (UINT32_C(1) << i)) {
-                    DmMc02CanFrame frame = { .tx_index = i };
-
-                    fdcan_tx_complete(state, &frame, false);
-                }
+            fdcan_finish_tx_slots(state, pending);
+            fdcan_store(state, FDCAN_TXBCF,
+                        fdcan_load(state, FDCAN_TXBCF, 4) | pending, 4);
+            state->tx_ctrl_deadline_ns = 0;
+            if (state->tx_ctrl_timer) {
+                timer_del(state->tx_ctrl_timer);
             }
             state->rx_wire_len = 0;
             state->rx_fifo_fill = 0;
@@ -1466,6 +1643,9 @@ void dm_mc02_fdcan_reset(DmMc02Fdcan *s)
     }
     fdcan_remove_tx_watch(s);
     memset(s->regs, 0, sizeof(s->regs));
+    /* STM32H723 M_CAN release and endian test registers. */
+    fdcan_store(s, FDCAN_CREL, 0x32141218, 4);
+    fdcan_store(s, FDCAN_ENDN, 0x87654321, 4);
     /* M_CAN is disconnected from the bus until software completes
      * initialization and clears CCCR.INIT. */
     fdcan_store(s, FDCAN_CCCR, FDCAN_CCCR_INIT, 4);
@@ -1485,8 +1665,12 @@ void dm_mc02_fdcan_reset(DmMc02Fdcan *s)
     s->rx_buffer_configured = false;
     s->tx_fifo_configured = false;
     s->tx_pending_mask = 0;
+    memset(s->tx_retry_at_ns, 0, sizeof(s->tx_retry_at_ns));
+    memset(s->tx_complete_at_ns, 0, sizeof(s->tx_complete_at_ns));
+    s->tx_wire_queued_mask = 0;
     s->tx_fifo_get = 0;
     s->bus_off = false;
+    s->tx_ctrl_deadline_ns = 0;
     s->rx_dropped = 0;
     s->tx_dropped = 0;
     s->tx_no_ack = 0;
@@ -1499,6 +1683,9 @@ void dm_mc02_fdcan_reset(DmMc02Fdcan *s)
     memset(s->irq_level_valid, 0, sizeof(s->irq_level_valid));
     if (s->tx_timer) {
         timer_del(s->tx_timer);
+    }
+    if (s->tx_ctrl_timer) {
+        timer_del(s->tx_ctrl_timer);
     }
     refresh_sizes(s);
     fdcan_update_irq(s);
@@ -1584,7 +1771,7 @@ bool dm_mc02_fdcan_state_valid(const DmMc02Fdcan *s)
 
     if (!s || s->rx_wire_len > sizeof(s->rx_wire) ||
         !fdcan_tx_queue_bytes(s, NULL) ||
-        s->tx_next_ns > INT64_MAX) {
+        s->tx_next_ns > INT64_MAX || s->tx_ctrl_deadline_ns > INT64_MAX) {
         return false;
     }
 
@@ -1609,13 +1796,22 @@ bool dm_mc02_fdcan_state_valid(const DmMc02Fdcan *s)
 
     valid_mask = tx_fifo_size >= 32 ? UINT32_MAX :
                  ((UINT32_C(1) << tx_fifo_size) - 1);
-    if (s->tx_pending_mask & ~valid_mask) {
+    if ((s->tx_pending_mask & ~valid_mask) ||
+        (s->tx_wire_queued_mask & ~s->tx_pending_mask) ||
+        (!s->tx_queue_count && s->tx_next_ns)) {
         return false;
     }
-    if (!s->tx_queue_count && s->tx_next_ns) {
-        return false;
+    for (unsigned i = 0; i < DM_MC02_FDCAN_TX_REQUEST_SIZE; ++i) {
+        uint64_t retry = s->tx_retry_at_ns[i];
+        uint64_t complete = s->tx_complete_at_ns[i];
+        bool pending = s->tx_pending_mask & (UINT32_C(1) << i);
+
+        if ((retry && complete) || retry > INT64_MAX || complete > INT64_MAX ||
+            pending != (retry || complete)) {
+            return false;
+        }
     }
-    return true;
+    return fdcan_next_deadline(s) == s->tx_ctrl_deadline_ns;
 }
 
 static bool fdcan_message_ram_span_valid(const DmMc02Fdcan *s,
@@ -1729,6 +1925,11 @@ void dm_mc02_fdcan_sync_runtime(DmMc02Fdcan *s)
     fdcan_update_irq(s);
 
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s->tx_ctrl_deadline_ns && s->tx_ctrl_timer) {
+        timer_del(s->tx_ctrl_timer);
+        timer_mod(s->tx_ctrl_timer,
+                  s->tx_ctrl_deadline_ns < now ? now : s->tx_ctrl_deadline_ns);
+    }
     if (deadline && s->tx_queue_count && s->tx_timer && s->chr_enabled &&
         s->transceiver_powered && qemu_chr_fe_backend_open(&s->chr)) {
         s->tx_next_ns = deadline < now ? now : deadline;

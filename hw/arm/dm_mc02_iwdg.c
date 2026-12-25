@@ -2,7 +2,6 @@
 #include "qemu/osdep.h"
 #include "hw/arm/dm_mc02_iwdg.h"
 #include "qemu/timer.h"
-#include "sysemu/reset.h"
 #include "sysemu/runstate.h"
 
 #define IWDG_KR  DM_MC02_IWDG_KR_OFFSET
@@ -330,10 +329,8 @@ static const MemoryRegionOps dm_mc02_iwdg_ops = {
     .valid.max_access_size = 4,
 };
 
-void dm_mc02_iwdg_reset(void *opaque)
+void dm_mc02_iwdg_reset(DmMc02Iwdg *s)
 {
-    DmMc02Iwdg *s = opaque;
-
     timer_del(s->timeout_timer);
     timer_del(s->update_timer);
     memset(s->regs, 0, sizeof(s->regs));
@@ -398,8 +395,13 @@ void dm_mc02_iwdg_init(DmMc02Iwdg *state, Object *owner)
                                         dm_mc02_iwdg_timeout, state);
     state->update_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                        dm_mc02_iwdg_update, state);
-    qemu_register_reset(dm_mc02_iwdg_reset, state);
     dm_mc02_iwdg_reset(state);
+}
+
+void dm_mc02_iwdg_cleanup(DmMc02Iwdg *state)
+{
+    g_clear_pointer(&state->timeout_timer, timer_free);
+    g_clear_pointer(&state->update_timer, timer_free);
 }
 
 void dm_mc02_iwdg_sync_runtime(DmMc02Iwdg *s)

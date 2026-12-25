@@ -11,6 +11,7 @@
 #define HW_ARM_ARMV7M_NVIC_H
 
 #include "target/arm/cpu.h"
+#include "hw/clock.h"
 #include "hw/sysbus.h"
 #include "hw/timer/armv7m_systick.h"
 #include "qom/object.h"
@@ -77,6 +78,14 @@ struct NVICState {
     int vectpending_prio; /* group prio of the exception in vectpending */
 
     MemoryRegion sysregmem;
+
+    /* Optional DWT cycle counter, clocked from the CPU clock. */
+    MemoryRegion dwtmem;
+    Clock *dwtclk;
+    bool trcena;
+    bool cyccntena;
+    uint32_t cyccnt;
+    int64_t cyccnt_base_ns;
 
     uint32_t num_irq;
     qemu_irq excpout;

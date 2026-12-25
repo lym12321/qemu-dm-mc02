@@ -18,6 +18,7 @@
 #define DM_MC02_FDCAN_REGION_SIZE 0x800
 #define DM_MC02_CAN_WIRE_SIZE 84
 #define DM_MC02_FDCAN_TX_QUEUE_SIZE 16
+#define DM_MC02_FDCAN_TX_REQUEST_SIZE 32
 
 typedef struct DmMc02FdcanTxState {
     uint32_t pending_frames;
@@ -58,6 +59,12 @@ typedef struct DmMc02Fdcan {
     bool rx_buffer_configured;
     bool tx_fifo_configured;
     uint32_t tx_pending_mask;
+    uint64_t tx_retry_at_ns[DM_MC02_FDCAN_TX_REQUEST_SIZE];
+    uint64_t tx_complete_at_ns[DM_MC02_FDCAN_TX_REQUEST_SIZE];
+    uint32_t tx_wire_queued_mask;
+    uint64_t tx_ctrl_next_ns;
+    QEMUTimer *tx_ctrl_timer;
+    uint64_t tx_ctrl_deadline_ns;
     uint8_t tx_fifo_get;
     uint64_t rx_dropped;
     uint64_t tx_dropped;

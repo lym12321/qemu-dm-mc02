@@ -31,6 +31,7 @@
 #define TIM_BDTR  0x44
 
 #define TIM_CR1_CEN (1u << 0)
+#define TIM_CR1_URS (1u << 2)
 #define TIM_CR1_DIR (1u << 4)
 #define TIM_CR1_CMS_MASK (3u << 5)
 #define TIM_CR1_ARPE (1u << 7)
@@ -2601,9 +2602,11 @@ static void tim2_generate_update_event(DmMc02Tim2 *s,
         s->start_counting_down = false;
     }
 
-    /* UIF is latched independently from UIE; polling firmware must see the
-     * update event even when the interrupt is masked. */
-    tim2_raise_flags(s, TIM_SR_UIF);
+    /* HAL sets URS during UG to load preloads without a spurious first IRQ.
+     * Counter overflow still latches UIF independently of UIE. */
+    if (!reset_counter || !(tim2_load(s, TIM_CR1, 4) & TIM_CR1_URS)) {
+        tim2_raise_flags(s, TIM_SR_UIF);
+    }
     if (s->update_callback) {
         s->update_callback(s->update_opaque);
     }
@@ -2868,11 +2871,9 @@ static void tim2_write_at(void *opaque, hwaddr offset, uint64_t value,
         }
         return;
     }
-    if (offset == TIM_SR && size == sizeof(uint32_t)) {
-        /* STM32 timer status flags use write-zero-to-clear semantics. */
-        tim2_store(s, TIM_SR,
-                   tim2_load(s, TIM_SR, sizeof(uint32_t)) & (uint32_t)value,
-                   sizeof(uint32_t));
+    if (tim2_accesses(offset, size, TIM_SR)) {
+        /* W0C applies only to the bytes written. */
+        tim2_store(s, offset, tim2_load(s, offset, size) & value, size);
         tim2_update_irq(s);
         tim2_output_refresh(s);
         if (s->changed) {
@@ -2880,7 +2881,10 @@ static void tim2_write_at(void *opaque, hwaddr offset, uint64_t value,
         }
         return;
     }
-    tim2_store(s, offset, value, size);
+    /* EGR is a write-only strobe, not a persistent register. */
+    if (!tim2_accesses(offset, size, TIM_EGR)) {
+        tim2_store(s, offset, value, size);
+    }
     if (tim2_accesses(offset, size, TIM_CR1)) {
         s->counter_period_cached = false;
     }

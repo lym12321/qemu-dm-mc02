@@ -62,7 +62,8 @@ typedef struct DmMc02Iwdg {
 } DmMc02Iwdg;
 
 void dm_mc02_iwdg_init(DmMc02Iwdg *state, Object *owner);
-void dm_mc02_iwdg_reset(void *opaque);
+void dm_mc02_iwdg_reset(DmMc02Iwdg *state);
+void dm_mc02_iwdg_cleanup(DmMc02Iwdg *state);
 /* LSI frequency is a positive startup/next-arm configuration.  A zero value
  * is invalid and is never silently replaced with the default. */
 bool dm_mc02_iwdg_set_lsi_hz(DmMc02Iwdg *state, uint32_t lsi_hz);

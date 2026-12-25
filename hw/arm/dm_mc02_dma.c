@@ -926,123 +926,27 @@ static bool dm_mc02_dma_request_selected(DmMc02Dma *s, unsigned stream,
         timestamp_ns);
 }
 
-/* Plain M2P MMIO requests select a stream by DMAMUX alone. Fixed endpoint
- * callbacks and P2M sources retain their configured endpoint guard; PINC
- * matches the captured base while transfers still use the live PAR cursor. */
-static bool dm_mc02_dma_stream_request_matches(const DmMc02Dma *s,
-                                                unsigned stream,
-                                                hwaddr peripheral_addr,
-                                                bool has_endpoint)
+/* PAR is a live transfer cursor when PINC is set.  Peripheral request sources
+ * identify the configured endpoint, not the cursor after the previous beat;
+ * use the captured base for routing while request_stream() still uses the
+ * live PAR for the actual address-space access. */
+static hwaddr dm_mc02_dma_stream_endpoint(const DmMc02Dma *s, unsigned stream)
 {
     hwaddr base = dm_mc02_dma_stream_base(stream);
     uint32_t cr = dm_mc02_dma_load(s->regs, base + DMA_SxCR, 4);
     hwaddr endpoint = dm_mc02_dma_load(s->regs, base + DMA_SxPAR, 4);
 
-    if (!has_endpoint && (cr & DMA_CR_DIR_MASK) == DMA_CR_DIR_M2P) {
-        return true;
-    }
     if (cr & DMA_CR_PINC) {
         endpoint = s->reload_ndtr[stream] ? s->reload_par[stream] : endpoint;
     }
-    return endpoint == peripheral_addr;
+    return endpoint;
 }
 
-static bool dm_mc02_dma_request_internal(
-    DmMc02Dma *state, const DmMc02Dmamux *dmamux, uint32_t request_id,
-    hwaddr peripheral_addr, const DmMc02DmaEndpoint *endpoint,
-    uint64_t timestamp_ns)
+static uint8_t dm_mc02_dma_route_mask(const DmMc02Dma *state,
+                                       const DmMc02Dmamux *dmamux,
+                                       uint32_t requested, hwaddr peripheral_addr,
+                                       bool has_endpoint)
 {
-    uint32_t requested = request_id & DMAMUX_REQ_ID_MASK;
-    uint8_t cached_mask = 0;
-
-    if (state->request_cache_valid &&
-        state->request_cache_dmamux == dmamux &&
-        state->request_cache_generation == dmamux->generation &&
-        state->request_cache_seen[requested] &&
-        state->request_cache_has_endpoint[requested] == (endpoint != NULL) &&
-        state->request_cache_peripheral_addr[requested] == peripheral_addr) {
-        cached_mask = state->request_stream_mask[requested];
-        if (!cached_mask) {
-            return false;
-        }
-        if (!(cached_mask & (cached_mask - 1))) {
-            unsigned stream = ctz32(cached_mask);
-            unsigned channel = stream + state->dmamux_channel_offset;
-
-            if (channel * DMAMUX_CXCR_STRIDE + 4 <=
-                    DM_MC02_DMAMUX_REGION_SIZE &&
-                (dm_mc02_dma_load(dmamux->regs,
-                                  channel * DMAMUX_CXCR_STRIDE, 4) &
-                 DMAMUX_REQ_ID_MASK) == requested &&
-                dm_mc02_dma_stream_request_matches(state, stream,
-                                                     peripheral_addr,
-                                                     endpoint != NULL)) {
-                bool moved = dm_mc02_dma_request_selected(
-                    state, stream, peripheral_addr, endpoint, timestamp_ns);
-
-                dm_mc02_dma_update_irq(state, stream);
-                return moved;
-            }
-            /* The stream tuple changed without a DMAMUX generation change;
-             * rebuild the cached endpoint before servicing the request. */
-            goto scan_request;
-        }
-        {
-            bool valid = true;
-
-            for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-                unsigned channel;
-                uint32_t mux;
-
-                if (!(cached_mask & (1u << stream))) {
-                    continue;
-                }
-                channel = stream + state->dmamux_channel_offset;
-                if (channel * DMAMUX_CXCR_STRIDE + 4 >
-                        DM_MC02_DMAMUX_REGION_SIZE) {
-                    valid = false;
-                    break;
-                }
-                mux = dm_mc02_dma_load(dmamux->regs,
-                                       channel * DMAMUX_CXCR_STRIDE, 4);
-                if ((mux & DMAMUX_REQ_ID_MASK) != requested ||
-                    !dm_mc02_dma_stream_request_matches(
-                        state, stream, peripheral_addr, endpoint != NULL)) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (valid) {
-                unsigned stream = dm_mc02_dma_pick_request_stream(
-                    state, cached_mask);
-
-                if (stream == DMA_STREAM_COUNT) {
-                    return false;
-                }
-                bool moved = dm_mc02_dma_request_selected(
-                    state, stream, peripheral_addr, endpoint, timestamp_ns);
-
-                dm_mc02_dma_update_irq(state, stream);
-                return moved;
-            }
-            /* The stream tuple changed without a DMAMUX generation change;
-             * rebuild the cached endpoint before servicing the request. */
-            goto scan_request;
-        }
-    }
-
-scan_request:
-    if (!state->request_cache_valid ||
-        state->request_cache_dmamux != dmamux ||
-        state->request_cache_generation != dmamux->generation) {
-        memset(state->request_stream_mask, 0,
-               sizeof(state->request_stream_mask));
-        memset(state->request_cache_seen, 0, sizeof(state->request_cache_seen));
-        state->request_cache_dmamux = dmamux;
-        state->request_cache_generation = dmamux->generation;
-        state->request_cache_valid = true;
-    }
-
     /* STM32H7 maps DMA1 Stream N to DMAMUX1 channel N and DMA2 Stream N to
      * DMAMUX1 channel N+8.  Looking up the request ID in the channel register
      * routes the request independently of ordinary M2P destination PAR.
@@ -1059,31 +963,97 @@ scan_request:
         mux = dm_mc02_dma_load(dmamux->regs,
                                channel * DMAMUX_CXCR_STRIDE, 4);
 
-        if ((mux & DMAMUX_REQ_ID_MASK) != requested ||
-            !dm_mc02_dma_stream_request_matches(state, stream,
-                                                 peripheral_addr,
-                                                 endpoint != NULL)) {
+        if ((mux & DMAMUX_REQ_ID_MASK) != requested) {
+            continue;
+        }
+        hwaddr base = dm_mc02_dma_stream_base(stream);
+        uint32_t cr = dm_mc02_dma_load(state->regs, base + DMA_SxCR, 4);
+        if ((has_endpoint || (cr & DMA_CR_DIR_MASK) != DMA_CR_DIR_M2P) &&
+            dm_mc02_dma_stream_endpoint(state, stream) != peripheral_addr) {
             continue;
         }
         stream_mask |= 1u << stream;
     }
-    state->request_stream_mask[requested] = stream_mask;
-    state->request_cache_seen[requested] = 1;
-    state->request_cache_has_endpoint[requested] = endpoint != NULL;
-    state->request_cache_peripheral_addr[requested] = peripheral_addr;
+    return stream_mask;
+}
 
-    /* Requests are raised by peripheral MMIO events rather than by the DMA
-     * register write path, so refresh each matching level-sensitive IRQ. */
-    unsigned stream = dm_mc02_dma_pick_request_stream(state, stream_mask);
+static uint8_t dm_mc02_dma_request_mask(DmMc02Dma *s, const DmMc02Dmamux *mux,
+                                         uint32_t request_id, hwaddr addr,
+                                         bool has_endpoint)
+{
+    uint32_t request = request_id & DMAMUX_REQ_ID_MASK;
 
-    if (stream == DMA_STREAM_COUNT) {
+    /* CR/PAR/NDTR writes invalidate routes. EN, NDTR and priority are read at
+     * arbitration time. Only the wired mux owns the cached generation. */
+    if (mux != s->dmamux) {
+        return dm_mc02_dma_route_mask(s, mux, request, addr, has_endpoint);
+    }
+    if (!s->request_cache_valid || s->request_cache_generation != mux->generation) {
+        memset(s->request_cache_seen, 0, sizeof(s->request_cache_seen));
+        s->request_cache_generation = mux->generation;
+        s->request_cache_valid = true;
+    }
+    if (!s->request_cache_seen[request] ||
+        s->request_cache_has_endpoint[request] != has_endpoint ||
+        s->request_cache_peripheral_addr[request] != addr) {
+        s->request_stream_mask[request] =
+            dm_mc02_dma_route_mask(s, mux, request, addr, has_endpoint);
+        s->request_cache_peripheral_addr[request] = addr;
+        s->request_cache_has_endpoint[request] = has_endpoint;
+        s->request_cache_seen[request] = 1;
+    }
+    return s->request_stream_mask[request];
+}
+
+typedef struct DmMc02DmaRoute {
+    DmMc02Dma *dma;
+    uint8_t mask;
+    unsigned stream;
+} DmMc02DmaRoute;
+
+/* If firmware duplicates a request across controllers, prefer DMA1. Resolve
+ * before transfer so a failed beat cannot be retried on a different stream. */
+static DmMc02DmaRoute dm_mc02_dma_resolve(DmMc02Dma *state,
+                                           const DmMc02Dmamux *mux,
+                                           uint32_t request, hwaddr addr,
+                                           bool has_endpoint)
+{
+    DmMc02Dma *controllers = mux->controllers ? mux->controllers : state;
+    unsigned count = mux->controllers ? DM_MC02_DMA_CONTROLLER_COUNT : 1;
+
+    for (unsigned i = 0; i < count; ++i) {
+        DmMc02Dma *dma = &controllers[i];
+        uint8_t mask = dm_mc02_dma_request_mask(dma, mux, request, addr,
+                                                   has_endpoint);
+        unsigned stream;
+
+        if (!mask) {
+            continue;
+        }
+        stream = dm_mc02_dma_pick_request_stream(dma, mask);
+        if (stream != DMA_STREAM_COUNT) {
+            return (DmMc02DmaRoute){ dma, mask, stream };
+        }
+    }
+    return (DmMc02DmaRoute){ 0 };
+}
+
+static bool dm_mc02_dma_request_internal(
+    DmMc02Dma *state, const DmMc02Dmamux *dmamux, uint32_t request_id,
+    hwaddr peripheral_addr, const DmMc02DmaEndpoint *endpoint,
+    uint64_t timestamp_ns)
+{
+    DmMc02DmaRoute route = dm_mc02_dma_resolve(state, dmamux, request_id,
+                                               peripheral_addr, endpoint != NULL);
+    bool moved;
+
+    if (!route.dma) {
         return false;
     }
-    bool moved = dm_mc02_dma_request_selected(state, stream,
-                                              peripheral_addr, endpoint,
-                                              timestamp_ns);
-
-    dm_mc02_dma_update_irq(state, stream);
+    moved = dm_mc02_dma_request_selected(route.dma, route.stream,
+                                          peripheral_addr, endpoint,
+                                          timestamp_ns);
+    dm_mc02_dma_update_irq(route.dma, route.stream);
     return moved;
 }
 
@@ -1108,6 +1078,16 @@ bool dm_mc02_dma_request_at(DmMc02Dma *state, const DmMc02Dmamux *dmamux,
     return moved;
 }
 
+bool dm_mc02_dma_has_pending_request(DmMc02Dma *state,
+                                     const DmMc02Dmamux *dmamux,
+                                     uint32_t request_id,
+                                     hwaddr peripheral_addr)
+{
+    return state && dmamux &&
+           dm_mc02_dma_resolve(state, dmamux, request_id,
+                               peripheral_addr, true).dma;
+}
+
 bool dm_mc02_dma_request_endpoint(
     DmMc02Dma *state, const DmMc02Dmamux *dmamux, uint32_t request_id,
     hwaddr peripheral_addr, const DmMc02DmaEndpoint *endpoint,
@@ -1123,32 +1103,12 @@ bool dm_mc02_dma_request_endpoint(
                                         timestamp_ns);
 }
 
-static bool dm_mc02_dma_batch_stream_matches(const DmMc02Dma *state,
-                                             const DmMc02Dmamux *dmamux,
-                                             unsigned stream,
-                                             uint32_t requested,
-                                             hwaddr peripheral_addr,
-                                             bool has_endpoint)
-{
-    unsigned channel = stream + state->dmamux_channel_offset;
-
-    if (channel * DMAMUX_CXCR_STRIDE + 4 > DM_MC02_DMAMUX_REGION_SIZE) {
-        return false;
-    }
-    return (dm_mc02_dma_load(dmamux->regs,
-                             channel * DMAMUX_CXCR_STRIDE, 4) &
-            DMAMUX_REQ_ID_MASK) == requested &&
-           dm_mc02_dma_stream_request_matches(state, stream,
-                                               peripheral_addr, has_endpoint);
-}
-
 static bool dm_mc02_dma_request_batch_internal(
     DmMc02Dma *state, const DmMc02Dmamux *dmamux, uint32_t request_id,
     hwaddr peripheral_addr, const DmMc02DmaEndpoint *endpoint,
     uint64_t timestamp_ns, unsigned items)
 {
-    uint32_t requested = request_id & DMAMUX_REQ_ID_MASK;
-    uint8_t stream_mask = 0;
+    DmMc02DmaRoute route;
     bool moved = false;
 
     if (!state || !dmamux || !items) {
@@ -1158,22 +1118,19 @@ static bool dm_mc02_dma_request_batch_internal(
     /* The batch is deliberately resolved once.  It is a bounded fast path
      * for repeated events from one peripheral endpoint; the legacy request()
      * path remains available when each event must expose its own IRQ edge. */
-    for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-        if (dm_mc02_dma_batch_stream_matches(state, dmamux, stream,
-                                             requested, peripheral_addr,
-                                             endpoint != NULL)) {
-            stream_mask |= 1u << stream;
-        }
-    }
-    if (!stream_mask) {
+    route = dm_mc02_dma_resolve(state, dmamux, request_id,
+                                 peripheral_addr, endpoint != NULL);
+    if (!route.dma) {
         return false;
     }
+    state = route.dma;
 
     /* Preserve the order of repeated request() calls: each peripheral event
      * is arbitrated independently.  Read PAR for each item so a selected
      * peripheral-increment stream keeps its endpoint semantics. */
     for (unsigned item = 0; item < items; ++item) {
-        unsigned stream = dm_mc02_dma_pick_request_stream(state, stream_mask);
+        unsigned stream = item ? dm_mc02_dma_pick_request_stream(state, route.mask) :
+                                 route.stream;
 
         if (stream == DMA_STREAM_COUNT) {
             break;
@@ -1194,7 +1151,7 @@ static bool dm_mc02_dma_request_batch_internal(
     /* Status flags remain latched per item, while the expensive IRQ fan-out
      * is intentionally performed only at the batch boundary. */
     for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-        if (stream_mask & (1u << stream)) {
+        if (route.mask & (1u << stream)) {
             dm_mc02_dma_update_irq(state, stream);
         }
     }
@@ -1322,26 +1279,24 @@ bool dm_mc02_dma_request_batch_coalesced(DmMc02Dma *state,
                                          hwaddr peripheral_addr,
                                          unsigned items)
 {
-    uint32_t requested = request_id & DMAMUX_REQ_ID_MASK;
-    uint8_t stream_mask = 0;
+    DmMc02DmaRoute route;
 
     if (!state || !dmamux || !items) {
         return false;
     }
-    for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-        if (dm_mc02_dma_batch_stream_matches(state, dmamux, stream,
-                                             requested, peripheral_addr,
-                                             false)) {
-            stream_mask |= 1u << stream;
-        }
+    route = dm_mc02_dma_resolve(state, dmamux, request_id,
+                                 peripheral_addr, false);
+    if (!route.dma) {
+        return false;
     }
-    if (!stream_mask || (stream_mask & (stream_mask - 1))) {
+    state = route.dma;
+    if (route.mask & (route.mask - 1)) {
         return dm_mc02_dma_request_batch(state, dmamux, request_id,
                                          peripheral_addr, items);
     }
 
     {
-        unsigned stream = ctz32(stream_mask);
+        unsigned stream = route.stream;
         bool moved = dm_mc02_dma_request_batch_coalesced_one(
             state, stream, peripheral_addr, items);
 
@@ -1552,6 +1507,7 @@ static void dm_mc02_dma_write_registers(void *opaque, hwaddr offset,
 {
     DmMc02Dma *s = opaque;
     uint32_t old_cr = 0;
+    unsigned cr_stream = DMA_STREAM_COUNT;
 
     if (offset + size > DM_MC02_DMA_REGION_SIZE || size > 4) {
         return;
@@ -1564,12 +1520,12 @@ static void dm_mc02_dma_write_registers(void *opaque, hwaddr offset,
         return;
     }
 
-    /* A changed CR or PAR can change both eligibility and endpoint matching;
-     * invalidate the request index before the next peripheral event. */
+    /* Reprogramming NDTR also captures the base used for PINC routing. */
     for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
         hwaddr base = dm_mc02_dma_stream_base(stream);
 
         if (dm_mc02_dma_accesses(offset, size, base + DMA_SxCR) ||
+            dm_mc02_dma_accesses(offset, size, base + DMA_SxNDTR) ||
             dm_mc02_dma_accesses(offset, size, base + DMA_SxPAR)) {
             s->request_cache_valid = false;
             break;
@@ -1586,12 +1542,11 @@ static void dm_mc02_dma_write_registers(void *opaque, hwaddr offset,
             }
         }
     }
-    if (size == 4) {
-        for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-            if (offset == dm_mc02_dma_stream_base(stream) + DMA_SxCR) {
-                old_cr = dm_mc02_dma_load(s->regs, offset, 4);
-                break;
-            }
+    if (offset >= DMA_STREAM_BASE &&
+        (offset - DMA_STREAM_BASE) % DMA_STREAM_STRIDE == DMA_SxCR) {
+        cr_stream = (offset - DMA_STREAM_BASE) / DMA_STREAM_STRIDE;
+        if (cr_stream < DMA_STREAM_COUNT) {
+            old_cr = dm_mc02_dma_load(s->regs, offset, 4);
         }
     }
     dm_mc02_dma_store(s->regs, offset, value, size);
@@ -1661,24 +1616,12 @@ static void dm_mc02_dma_write_registers(void *opaque, hwaddr offset,
     /* A stream may be enabled after all configuration registers were
      * written with a sub-word access pattern.  Ensure there is still a
      * reload tuple before the first circular transfer. */
-    if (size == 4) {
-        for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-            hwaddr base = dm_mc02_dma_stream_base(stream);
-
-            if (offset == base + DMA_SxCR &&
-                value & DMA_CR_EN) {
-                if (!(old_cr & DMA_CR_EN)) {
-                    dm_mc02_dma_fifo_clear(s, stream);
-                }
-                if (!s->reload_ndtr[stream]) {
-                    dm_mc02_dma_capture_reload(s, stream);
-                }
-                break;
-            }
-            if (offset == base + DMA_SxCR && !(value & DMA_CR_EN)) {
-                dm_mc02_dma_fifo_clear(s, stream);
-                break;
-            }
+    if (cr_stream < DMA_STREAM_COUNT) {
+        if (!(value & DMA_CR_EN) || !(old_cr & DMA_CR_EN)) {
+            dm_mc02_dma_fifo_clear(s, cr_stream);
+        }
+        if ((value & DMA_CR_EN) && !s->reload_ndtr[cr_stream]) {
+            dm_mc02_dma_capture_reload(s, cr_stream);
         }
     }
     dm_mc02_dma_maybe_run(s, offset);
@@ -1688,18 +1631,20 @@ static void dm_mc02_dma_write_registers(void *opaque, hwaddr offset,
      * while a status flag is already set has the expected effect. */
     dm_mc02_dma_update_irqs(s);
 
-    /* The board's SPI TX path uses this as its explicit request source.  The
-     * register has already been committed before the callback runs, and the
-     * callback only schedules a timer; it never transfers from this MMIO
-     * write stack. */
-    if (size == 4 && !(old_cr & DMA_CR_EN) && (value & DMA_CR_EN) &&
-        s->stream_enabled) {
-        for (unsigned stream = 0; stream < DMA_STREAM_COUNT; ++stream) {
-            if (offset == dm_mc02_dma_stream_base(stream) + DMA_SxCR) {
-                s->stream_enabled(s->stream_enabled_opaque, stream,
-                                  (uint32_t)value);
-                break;
-            }
+    if (cr_stream < DMA_STREAM_COUNT && !(old_cr & DMA_CR_EN) &&
+        (value & DMA_CR_EN) && s->stream_enabled && s->dmamux) {
+        unsigned channel = cr_stream + s->dmamux_channel_offset;
+        uint32_t cr = dm_mc02_dma_load(s->regs, offset, 4);
+        uint32_t dir = cr & DMA_CR_DIR_MASK;
+
+        if ((cr & DMA_CR_EN) && (dir == DMA_CR_DIR_M2P || dir == DMA_CR_DIR_P2M) &&
+            channel < DM_MC02_DMAMUX_REGION_SIZE / DMAMUX_CXCR_STRIDE) {
+            uint32_t mux = dm_mc02_dma_load(s->dmamux->regs,
+                                             channel * DMAMUX_CXCR_STRIDE, 4);
+
+            s->stream_enabled(s->stream_enabled_opaque, s, cr_stream, cr,
+                              mux & DMAMUX_REQ_ID_MASK,
+                              dm_mc02_dma_stream_endpoint(s, cr_stream));
         }
     }
 }
@@ -1822,7 +1767,6 @@ void dm_mc02_dma_reset(DmMc02Dma *s)
     memset(s->stream_irq_level, 0, sizeof(s->stream_irq_level));
     memset(s->stream_irq_level_valid, 0,
            sizeof(s->stream_irq_level_valid));
-    s->request_cache_dmamux = NULL;
     s->request_cache_generation = 0;
     s->request_cache_valid = false;
     dm_mc02_dma_update_irqs(s);
@@ -1866,7 +1810,6 @@ void dm_mc02_dma_sync_runtime(DmMc02Dma *s)
            sizeof(s->request_cache_has_endpoint));
     memset(s->request_cache_peripheral_addr, 0,
            sizeof(s->request_cache_peripheral_addr));
-    s->request_cache_dmamux = NULL;
     s->request_cache_generation = 0;
     s->request_cache_valid = false;
 
@@ -1887,9 +1830,12 @@ void dm_mc02_dmamux_reset(DmMc02Dmamux *s)
 }
 
 void dm_mc02_dma_set_stream_enabled_callback(DmMc02Dma *state,
+                                              const DmMc02Dmamux *dmamux,
                                               DmMc02DmaStreamEnabled *callback,
                                               void *opaque)
 {
+    state->dmamux = dmamux;
+    state->request_cache_valid = false;
     state->stream_enabled = callback;
     state->stream_enabled_opaque = opaque;
 }

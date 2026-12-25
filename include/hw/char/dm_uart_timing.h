@@ -26,7 +26,11 @@ typedef struct DmUartTiming {
     uint64_t frame_duration_ns;
 } DmUartTiming;
 
-/* baud_hz = baud_numerator / baud_denominator; frame duration is rounded up. */
+DmUartTiming dm_uart_frame_timing(uint64_t kernel_clock_hz, uint32_t raw_brr,
+                                  uint8_t raw_presc_code, uint32_t cr1,
+                                  uint32_t cr2);
+
+/* 8N1. baud_hz = baud_numerator / baud_denominator, rounded up in ns. */
 DmUartTiming dm_uart_timing_calculate(uint64_t kernel_clock_hz,
                                       uint32_t raw_brr,
                                       uint8_t raw_presc_code,

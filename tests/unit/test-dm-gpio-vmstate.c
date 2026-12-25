@@ -1,5 +1,6 @@
 /* Focused VMState contract test for the board-independent GPIO component. */
 #include "qemu/osdep.h"
+#include "dm-vmstate-file.h"
 #include "hw/arm/dm_mc02_gpio.h"
 #include "migration/migration.h"
 #include "migration/vmstate.h"
@@ -23,12 +24,7 @@ static QEMUFile *open_test_file(bool write)
     g_assert_cmpint(fd, >=, 0);
     g_assert_cmpint(lseek(fd, 0, SEEK_SET), ==, 0);
     if (write) {
-#ifdef _WIN32
-        /* This fixture does not link the block driver's ftruncate wrapper. */
-        g_assert_cmpint(_chsize_s(fd, 0), ==, 0);
-#else
-        g_assert_cmpint(ftruncate(fd, 0), ==, 0);
-#endif
+        dm_test_truncate(fd, 0);
     }
     ioc = QIO_CHANNEL(qio_channel_file_new_fd(fd));
     file = write ? qemu_file_new_output(ioc) : qemu_file_new_input(ioc);

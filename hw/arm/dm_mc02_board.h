@@ -29,6 +29,7 @@ typedef struct DmMc02Dma DmMc02Dma;
 typedef struct DmMc02Exti DmMc02Exti;
 typedef struct DmMc02Fdcan DmMc02Fdcan;
 typedef struct DmMc02Rng DmMc02Rng;
+typedef struct DmMc02Spi DmMc02Spi;
 typedef struct DmMc02Tim2 DmMc02Tim2;
 typedef struct DmMc02Uart DmMc02Uart;
 typedef struct DmMc02Usb DmMc02Usb;
@@ -87,19 +88,13 @@ typedef struct DmMc02BoardDeviceWiring {
     DmMc02BoardPin power_out1;
     DmMc02BoardPin power_out2;
     DmMc02BoardPin power_5v;
-    unsigned bmi_spi_controller;
-    unsigned bmi_spi_tx_dma;
-    unsigned bmi_spi_rx_dma;
-    unsigned bmi_spi_tx_stream;
-    unsigned bmi_spi_rx_stream;
-    uint32_t bmi_spi_tx_request;
-    uint32_t bmi_spi_rx_request;
+    DmMc02BoardPin bmi_int[4]; /* INT1..INT4, DM_MC02_BOARD_PIN_NONE if unwired */
+    unsigned bmi_spi_controller; /* 0: absent, 1: SPI1, 2: SPI2 */
     unsigned tim1_index;
     unsigned tim8_index;
     unsigned buzzer_timer_index;
     unsigned buzzer_channel;
     unsigned buzzer_gpio_af;
-    unsigned tim8_dma_controller;
     unsigned power_gpio_bank;
     unsigned power_vin_adc_channel;
     unsigned power_key_adc_channel;
@@ -165,8 +160,6 @@ typedef struct DmMc02BoardUartRoute {
     unsigned serial_slot;
     bool has_rx;
     bool has_tx;
-    bool rx_dma2;
-    bool tx_dma2;
     uint32_t rx_request;
     uint32_t tx_request;
     bool rs485;
@@ -184,12 +177,6 @@ typedef struct DmMc02BoardFdcanRoute {
     unsigned irq[2];
 } DmMc02BoardFdcanRoute;
 
-typedef struct DmMc02BoardDmaUartRoute {
-    unsigned stream;
-    unsigned uart_index;
-    bool tx;
-} DmMc02BoardDmaUartRoute;
-
 /* Board-level interrupt wiring.  Peripheral models expose generic interrupt
  * outputs; the profile owns the MCU vector chosen by this board. */
 typedef struct DmMc02BoardIrqMap {
@@ -198,6 +185,7 @@ typedef struct DmMc02BoardIrqMap {
     unsigned rng;
     unsigned usb;
     unsigned wwdg;
+    unsigned spi2;
     unsigned dma1[DM_MC02_BOARD_DMA_STREAM_COUNT];
     unsigned dma2[DM_MC02_BOARD_DMA_STREAM_COUNT];
 } DmMc02BoardIrqMap;
@@ -205,6 +193,7 @@ typedef struct DmMc02BoardIrqMap {
 typedef struct DmMc02BoardProfile {
     const char *name;
     const DmMc02SocProfile *soc;
+    bool minimal;
     DmMc02BoardDeviceWiring devices;
     const DmMc02BoardSpiCsRoute *spi_cs_routes;
     size_t spi_cs_route_count;
@@ -221,14 +210,11 @@ typedef struct DmMc02BoardProfile {
     uint32_t adc1_request;
     hwaddr tim8_ccr1;
     uint32_t tim8_request;
-    const DmMc02BoardDmaUartRoute *dma1_uart_routes;
-    size_t dma1_uart_route_count;
-    const DmMc02BoardDmaUartRoute *dma2_uart_routes;
-    size_t dma2_uart_route_count;
     DmMc02BoardIrqMap irqs;
 } DmMc02BoardProfile;
 
 const DmMc02BoardProfile *dm_mc02_board_dm_mc02(void);
+const DmMc02BoardProfile *dm_mc02_board_stm32h723_minimal(void);
 const DmMc02BoardProfile *dm_mc02_board_lookup(const char *name);
 bool dm_mc02_board_validate(const DmMc02BoardProfile *board,
                             Error **errp);
@@ -260,6 +246,7 @@ void dm_mc02_board_connect_irqs(const DmMc02BoardProfile *board,
                                 DmMc02Tim2 *tim2, DmMc02Tim2 *tim_aux,
                                 DmMc02Fdcan *fdcan, DmMc02Uart *uart,
                                 DmMc02Rng *rng,
+                                DmMc02Spi *spi1, DmMc02Spi *spi2,
                                 DmMc02Dma *dma1, DmMc02Dma *dma2,
                                 DmMc02Usb *usb, DmMc02Wwdg *wwdg,
                                 Error **errp);

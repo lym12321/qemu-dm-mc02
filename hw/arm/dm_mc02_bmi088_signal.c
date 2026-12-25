@@ -146,14 +146,23 @@ void dm_mc02_bmi088_signal_set_odr_period(DmMc02Bmi088Signal *signal,
 bool dm_mc02_bmi088_signal_accept_sample(DmMc02Bmi088Signal *signal,
                                          uint64_t sensor_time_ns)
 {
-    if (signal->odr_period_ns && signal->sample_time_valid &&
-        sensor_time_ns < signal->next_sample_time_ns) {
+    uint64_t period = signal->odr_period_ns;
+    uint64_t due = signal->next_sample_time_ns;
+
+    if (!period) {
+        return true;
+    }
+    if (!signal->sample_time_valid) {
+        due = sensor_time_ns;
+    } else if (sensor_time_ns < due) {
         return false;
+    } else if (sensor_time_ns - due >= period) {
+        /* Coalesce skipped periods without shifting the sensor clock. */
+        due += (sensor_time_ns - due) / period * period;
     }
-    if (signal->odr_period_ns) {
-        signal->sample_time_valid = true;
-        signal->next_sample_time_ns = sensor_time_ns + signal->odr_period_ns;
-    }
+    signal->sample_time_valid = true;
+    signal->next_sample_time_ns = due > UINT64_MAX - period ?
+                                  UINT64_MAX : due + period;
     return true;
 }
 

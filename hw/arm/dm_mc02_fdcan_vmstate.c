@@ -9,7 +9,7 @@ static int dm_mc02_fdcan_prepare_post_load(void *opaque, int version_id)
 
     /* v1/v2 decoded Message RAM byte fields as word counts and NDTB as
      * TFQS. Their registers and RAM bytes cannot be safely reinterpreted. */
-    if (version_id != 3) {
+    if (version_id != 4) {
         return -EINVAL;
     }
     return dm_mc02_fdcan_state_valid(state) ? 0 : -EINVAL;
@@ -46,6 +46,12 @@ static const VMStateField vmstate_dm_mc02_fdcan_fields[] = {
     VMSTATE_BOOL(rx_buffer_configured, DmMc02Fdcan),
     VMSTATE_BOOL(tx_fifo_configured, DmMc02Fdcan),
     VMSTATE_UINT32(tx_pending_mask, DmMc02Fdcan),
+    VMSTATE_UINT64_ARRAY(tx_retry_at_ns, DmMc02Fdcan,
+                         DM_MC02_FDCAN_TX_REQUEST_SIZE),
+    VMSTATE_UINT64_ARRAY(tx_complete_at_ns, DmMc02Fdcan,
+                         DM_MC02_FDCAN_TX_REQUEST_SIZE),
+    VMSTATE_UINT32(tx_wire_queued_mask, DmMc02Fdcan),
+    VMSTATE_UINT64(tx_ctrl_deadline_ns, DmMc02Fdcan),
     VMSTATE_UINT8(tx_fifo_get, DmMc02Fdcan),
     VMSTATE_UINT64(rx_dropped, DmMc02Fdcan),
     VMSTATE_UINT64(tx_dropped, DmMc02Fdcan),
@@ -65,16 +71,16 @@ static const VMStateField vmstate_dm_mc02_fdcan_fields[] = {
 
 const VMStateDescription vmstate_dm_mc02_fdcan_raw = {
     .name = "dm-mc02-fdcan-raw",
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .post_load = dm_mc02_fdcan_prepare_post_load,
     .fields = vmstate_dm_mc02_fdcan_fields,
 };
 
 static const VMStateDescription vmstate_dm_mc02_fdcan = {
     .name = "dm-mc02-fdcan",
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .post_load = dm_mc02_fdcan_post_load,
     .fields = vmstate_dm_mc02_fdcan_fields,
 };

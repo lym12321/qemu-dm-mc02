@@ -5,6 +5,7 @@
 #include "qemu/osdep.h"
 #include "chardev/char.h"
 #include "hw/arm/dm_mc02_uart.h"
+#include "hw/char/dm_uart_timing.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "sysemu/cpu-timers.h"
@@ -138,7 +139,9 @@ static void setup(Fixture *f, const void *data)
     f->irq = qemu_allocate_irq(set_irq, f, 0);
     dm_mc02_uart_set_irq(&f->uart, f->irq);
     write_reg(f, BRR, 32);
-    write_reg(f, CR1, (1u << 3) | (1u << 6)); /* TE + TCIE (CMSIS). */
+    DmUartTiming timing = dm_uart_timing_calculate(64000000, 32, 0, false);
+    g_assert_cmpuint(timing.frame_duration_ns, ==, FRAME_NS);
+    write_reg(f, CR1, (1u << 0) | (1u << 3) | (1u << 6));
 }
 
 static void teardown(Fixture *f, const void *data)

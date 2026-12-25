@@ -9,6 +9,12 @@ unsigned dm_test_clock_dispatches(void);
 extern void (*dm_test_irq)(qemu_irq irq, int level);
 
 /* No DMA is connected in this serializer isolation fixture. */
+bool dm_mc02_dma_has_pending_request(DmMc02Dma *d, const DmMc02Dmamux *m,
+                                     uint32_t request, hwaddr addr)
+{
+    g_assert_not_reached();
+}
+
 bool dm_mc02_dma_request(DmMc02Dma *d, const DmMc02Dmamux *m,
                          uint32_t request, hwaddr addr)
 {

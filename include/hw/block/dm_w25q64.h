@@ -12,5 +12,5 @@ uint8_t *dm_w25q64_storage(DeviceState *dev);
 uint32_t dm_w25q64_size(DeviceState *dev);
 
 /* Byte SSI profile: 0b/6b have one dummy token; eb has a mode byte and
- * two dummy tokens (four quad clocks). No lane/QE/electrical timing model. */
+ * two dummy tokens (four quad clocks). Quad commands require SR2.QE. */
 #endif

@@ -756,6 +756,11 @@ void dm_mc02_ospim_init(DmMc02Ospim *state, Object *owner)
 #define OCTOSPI_SR_TEF         (1u << 0)
 #define OCTOSPI_SR_BUSY        (1u << 5)
 
+#define W25Q_CMD_RELEASE_CRM        0xff
+#define W25Q_CMD_ENABLE_RESET       0x66
+#define W25Q_CMD_RESET              0x99
+#define W25Q_CMD_READ_STATUS2       0x35
+#define W25Q_CMD_WRITE_STATUS2      0x31
 #define W25Q_CMD_WRITE_ENABLE       0x06
 #define W25Q_CMD_READ_STATUS1       0x05
 #define W25Q_CMD_JEDEC_ID           0x9f
@@ -881,6 +886,8 @@ static bool dm_mc02_ospi_is_address_command(uint8_t command)
 static bool dm_mc02_ospi_command_uses_dlr(uint8_t command)
 {
     switch (command) {
+    case W25Q_CMD_WRITE_STATUS2:
+    case W25Q_CMD_READ_STATUS2:
     case W25Q_CMD_READ_STATUS1:
     case W25Q_CMD_JEDEC_ID:
     case W25Q_CMD_READ:
@@ -951,6 +958,7 @@ static void dm_mc02_ospi_prepare_read(DmMc02Ospi *s)
     switch (s->command) {
     case W25Q_CMD_JEDEC_ID:
     case W25Q_CMD_READ_STATUS1:
+    case W25Q_CMD_READ_STATUS2:
         break;
     case W25Q_CMD_READ:
     case W25Q_CMD_FAST_READ:
@@ -1005,14 +1013,27 @@ static void dm_mc02_ospi_execute(DmMc02Ospi *s)
     s->rx_dma_reserved_size = 0;
     s->rx_dma_reserved = false;
     s->tx_size = 0;
-    s->tx_expected = MIN(length, (uint32_t)DM_MC02_OSPI_MAX_PAGE_SIZE);
+    s->tx_expected = 0;
 
     switch (s->command) {
+    case W25Q_CMD_RELEASE_CRM:
+    case W25Q_CMD_ENABLE_RESET:
+    case W25Q_CMD_RESET:
     case W25Q_CMD_WRITE_ENABLE:
         dm_mc02_ospi_begin(s, s->command);
         dm_mc02_ospi_end(s);
         dm_mc02_ospi_finish(s, false);
         break;
+    case W25Q_CMD_WRITE_STATUS2:
+        if (length != 1) {
+            dm_mc02_ospi_finish(s, true);
+            break;
+        }
+        dm_mc02_ospi_begin(s, s->command);
+        s->tx_expected = length;
+        s->command_started = true;
+        break;
+    case W25Q_CMD_READ_STATUS2:
     case W25Q_CMD_READ_STATUS1:
     case W25Q_CMD_JEDEC_ID:
     case W25Q_CMD_READ:
@@ -1093,7 +1114,8 @@ static bool dm_mc02_ospi_data_write(DmMc02Ospi *s, uint64_t value,
                                      unsigned size)
 {
     if (!s->command_valid || !s->command_started ||
-        (s->command != W25Q_CMD_PAGE_PROGRAM &&
+        (s->command != W25Q_CMD_WRITE_STATUS2 &&
+         s->command != W25Q_CMD_PAGE_PROGRAM &&
          s->command != W25Q_CMD_QUAD_PAGE_PROGRAM) ||
         s->tx_expected > sizeof(s->tx_data) ||
         s->tx_size > s->tx_expected ||
