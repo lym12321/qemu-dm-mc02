@@ -9,6 +9,7 @@
 #define TIM12_CR1  (*(volatile uint32_t *)0x40001800u)
 #define TIM12_CCR2 (*(volatile uint32_t *)0x40001838u)
 #define SPI_CR1    (*(volatile uint32_t *)0x40003800u)
+#define SPI_CR2    (*(volatile uint32_t *)0x40003804u)
 #define SPI_SR     (*(volatile uint32_t *)0x40003814u)
 #define SPI_TXDR   (*(volatile uint32_t *)0x40003820u)
 #define SPI_RXDR   (*(volatile uint32_t *)0x40003830u)
@@ -36,7 +37,6 @@ void Reset_Handler(void)
 
     GPIOC_MODER = (GPIOC_MODER & ~((3u << 0) | (3u << 6))) |
                   (1u << 0) | (1u << 6);
-    SPI_CR1 = 1;
     result[0] = RESULT_MARKER;
     /* Exercise range and ODR registers before consuming the host IMU sample.
      * The 100 Hz settings also make the host timestamp part of this test. */

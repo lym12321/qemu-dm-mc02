@@ -43,6 +43,7 @@ pub fn validate_snapshot(state: &Value) -> Result<()> {
     let gpio = state["gpio"]
         .as_object()
         .ok_or_else(|| state_error("board GPIO must be object"))?;
+    let minimal = state["board"] == launch::BoardProfile::Minimal.name();
     if gpio.len() != 8 {
         return Err(state_error("board GPIO needs exactly banks A through H"));
     }
@@ -60,29 +61,38 @@ pub fn validate_snapshot(state: &Value) -> Result<()> {
         }
     }
     for alias in ["led", "key"] {
+        if minimal && state[alias].is_null() {
+            continue;
+        }
         gpio_pin(
             state[alias]["pin"]
                 .as_str()
                 .ok_or_else(|| state_error("missing board alias pin"))?,
         )?;
+        if alias == "led" {
+            uint(&state["led"]["rgb"], 0xff_ffff, "led.rgb")?;
+            uint(&state["led"]["brightness"], 0xff, "led.brightness")?;
+            if !matches!(
+                state["led"]["source"].as_str(),
+                Some("ws2812-dma" | "gpio-latch")
+            ) {
+                return Err(state_error("unsupported led.source"));
+            }
+        } else {
+            if !state["key"]["pressed"].is_boolean() {
+                return Err(state_error("key.pressed must be boolean"));
+            }
+            uint(&state["key"]["level"], 1, "key.level")?;
+        }
     }
-    uint(&state["led"]["rgb"], 0xff_ffff, "led.rgb")?;
-    uint(&state["led"]["brightness"], 0xff, "led.brightness")?;
-    if !matches!(
-        state["led"]["source"].as_str(),
-        Some("ws2812-dma" | "gpio-latch")
-    ) {
-        return Err(state_error("unsupported led.source"));
-    }
-    if !state["key"]["pressed"].is_boolean() {
-        return Err(state_error("key.pressed must be boolean"));
-    }
-    uint(&state["key"]["level"], 1, "key.level")?;
     Ok(())
 }
 pub fn digital_level(endpoint: &str, state: &Value) -> Result<bool> {
     validate_snapshot(state)?;
     match endpoint {
+        "key" | "led" if state[endpoint].is_null() => {
+            Err(admission(format!("board has no {endpoint} alias")))
+        }
         "key" => Ok(state["key"]["level"] == 1),
         "led" => Ok(state["led"]["rgb"].as_u64().unwrap() != 0),
         _ => {

@@ -171,8 +171,7 @@ pub struct MujocoEngine {
 #[cfg(feature = "mujoco")]
 impl MujocoEngine {
     pub fn new(path: &std::path::Path, count: usize, dt: f64, limit: f64) -> Result<Self> {
-        use crate::physics::mujoco::{CompiledModel, MujocoBindings, MujocoPhysics};
-        use mujoco_rs::wrappers::mj_model::MjtObj;
+        use crate::physics::mujoco::{discover_legacy_bindings, CompiledModel, MujocoPhysics};
         if !dt.is_finite() || dt <= 0.0 || count > 1024 {
             return Err(admission("invalid legacy MuJoCo count or timestep"));
         }
@@ -183,36 +182,8 @@ impl MujocoEngine {
         )
         .map_err(|e| admission(&e.to_string()))?;
         model.opt_mut().timestep = dt;
-        let count = count.min(model.nu() as usize);
-        let mut joints = Vec::new();
-        for a in 0..count {
-            let j = usize::try_from(model.actuator_trnid()[a][0])
-                .map_err(|_| admission("legacy actuator needs a named joint"))?;
-            let joint = model
-                .id_to_name(MjtObj::mjOBJ_JOINT, j)
-                .ok_or_else(|| admission("legacy actuator joint must be named"))?;
-            let actuator = model
-                .id_to_name(MjtObj::mjOBJ_ACTUATOR, a)
-                .ok_or_else(|| admission("legacy actuator must be named"))?;
-            joints.push((joint.to_string(), actuator.to_string()));
-        }
-        let sensor = |candidates: &[&str]| -> Result<String> {
-            candidates
-                .iter()
-                .find(|s| model.name_to_id(MjtObj::mjOBJ_SENSOR, s).is_some())
-                .map(|s| s.to_string())
-                .ok_or_else(|| {
-                    admission("legacy MuJoCo model needs named native gyro and accelerometer")
-                })
-        };
-        let bindings = MujocoBindings {
-            joints,
-            imus: vec![(
-                "imu".into(),
-                sensor(&["imu_gyro", "gyro"])?,
-                sensor(&["imu_accel", "accelerometer", "accel"])?,
-            )],
-        };
+        let bindings = discover_legacy_bindings(&model, count)?;
+        let count = bindings.joints.len();
         let names = bindings.joints.iter().map(|(j, _)| j.clone()).collect();
         Ok(Self {
             physics: MujocoPhysics::from_model(model, bindings)?,

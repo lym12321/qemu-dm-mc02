@@ -11,6 +11,7 @@
 #define RESULT          ((volatile uint32_t *)0x20000000u)
 
 #define USART_CR1_TE    (1u << 3)
+#define USART_CR1_UE    (1u << 0)
 #define USART_CR3_DMAT  (1u << 7)
 #define DMA_CR_EN       (1u << 0)
 #define DMA_CR_DIR_M2P  (1u << 6)
@@ -42,7 +43,7 @@ void Reset_Handler(void)
     DMA1_S1M0AR = (uint32_t)(uintptr_t)tx;
     DMA1_S1CR = DMA_CR_EN | DMA_CR_DIR_M2P | DMA_CR_CIRC | DMA_CR_MINC |
                 DMA_CR_HTIE | DMA_CR_TCIE;
-    USART1_CR1 = USART_CR1_TE;
+    USART1_CR1 = USART_CR1_UE | USART_CR1_TE;
     USART1_CR3 = USART_CR3_DMAT;
 
     for (;;) {

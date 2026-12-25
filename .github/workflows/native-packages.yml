@@ -84,8 +84,12 @@ jobs:
       - name: Package the small Linux firmware product
         run: |
           cargo build --release --locked -p sim-host
+          python3 tools/write-release-build-id.py --qemu build/qemu/qemu-system-arm \
+            --sim target/release/sim --qemu-build-dir build/qemu --profile firmware \
+            --output build/release-linux-firmware.json
           python3 tools/package-qemu.py --qemu build/qemu/qemu-system-arm \
-            --sim target/release/sim --output dist/dm-mc02-linux-firmware-x86_64
+            --sim target/release/sim --build-identity build/release-linux-firmware.json \
+            --output dist/dm-mc02-linux-firmware-x86_64
           cp build/guest/firmware.elf dist/dm-mc02-linux-firmware-x86_64/example.elf
           python3 tools/check-qemu-package.py \
             --sim dist/dm-mc02-linux-firmware-x86_64/sim \
@@ -93,6 +97,22 @@ jobs:
             --firmware dist/dm-mc02-linux-firmware-x86_64/example.elf \
             --report dist/dm-mc02-linux-firmware-x86_64/smoke.json
           tar -C dist -czf dist/dm-mc02-linux-firmware-x86_64.tar.gz dm-mc02-linux-firmware-x86_64
+      - name: Verify the Linux archive on a clean consumer image
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/dist/dm-mc02-linux-firmware-x86_64.tar.gz:/package.tar.gz:ro" \
+            -v "$GITHUB_WORKSPACE/tools/check-qemu-package.py:/check-qemu-package.py:ro" \
+            -w /tmp ubuntu:24.04 bash -euc '
+              tar -xzf /package.tar.gz
+              package=/tmp/dm-mc02-linux-firmware-x86_64
+              ldd "$package/sim" "$package/bin/qemu-system-arm" > /tmp/runtime-libraries.txt
+              if grep -E "not found|libpython|/nix/" /tmp/runtime-libraries.txt; then exit 1; fi
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                python3 libglib2.0-0t64 zlib1g
+              python3 /check-qemu-package.py --sim "$package/sim" \
+                --qemu "$package/bin/qemu-system-arm" --firmware "$package/example.elf" \
+                --report /tmp/consumer-smoke.json
+            '
       - uses: actions/upload-artifact@v4
         with:
           name: dm-mc02-linux-firmware-x86_64
@@ -104,8 +124,12 @@ jobs:
         run: |
           bash tools/build-linux-runtime.sh
           bash tools/build-linux-runtime.sh --example package_native_probe
+          python3 tools/write-release-build-id.py --qemu build/qemu/qemu-system-arm \
+            --sim target/release/sim --qemu-build-dir build/qemu --profile linux-full \
+            --output build/release-linux-full.json
           python3 tools/package-qemu.py --qemu build/qemu/qemu-system-arm \
             --sim target/release/sim --linux-full --mujoco-prefix "$DM_MUJOCO_PREFIX" \
+            --build-identity build/release-linux-full.json \
             --output dist/dm-mc02-linux-x86_64
           cp build/guest/firmware.elf dist/dm-mc02-linux-x86_64/example.elf
       - name: Run the standalone executable without native SDKs or Python in PATH
@@ -242,9 +266,14 @@ jobs:
         shell: msys2 {0}
         run: |
           export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+          python tools/write-release-build-id.py --qemu build/qemu/qemu-system-arm.exe \
+            --sim target/x86_64-pc-windows-msvc/release/sim.exe \
+            --qemu-build-dir build/qemu --profile windows-lab \
+            --output build/release-windows-lab.json
           python tools/package-qemu.py --qemu build/qemu/qemu-system-arm.exe \
             --sim target/x86_64-pc-windows-msvc/release/sim.exe \
             --dll-dir "$(cygpath -m /mingw64/bin)" --windows-lab \
+            --build-identity build/release-windows-lab.json \
             --output dist/dm-mc02-windows-x86_64
       - name: Include the actual firmware used by the package smoke
         shell: pwsh

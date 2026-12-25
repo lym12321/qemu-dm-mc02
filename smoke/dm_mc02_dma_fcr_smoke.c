@@ -109,7 +109,7 @@ void Reset_Handler(void)
     DMA1_S2FCR = (1u << 2);
 
     NVIC_ISER0 = 1u << DMA_IRQ;
-    USART1_CR1 = USART_CR1_TE | USART_CR1_RE;
+    USART1_CR1 = (1u << 0) | USART_CR1_TE | USART_CR1_RE;
     USART1_CR3 = USART_CR3_DMAT | USART_CR3_DMAR;
 
     while ((DMA1_S1NDTR || !(DMA1_LISR & (1u << 21))) && --timeout) {

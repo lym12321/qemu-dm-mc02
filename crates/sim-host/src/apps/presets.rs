@@ -26,6 +26,10 @@ fn admission(message: &str) -> Failure {
     Arc::new(Error::Admission(message.into()))
 }
 fn absolute(path: &std::path::Path) -> Result<PathBuf> {
+    // A scene generated on Windows can target a POSIX simulation host.
+    if cfg!(windows) && !path.is_absolute() && path.as_os_str().as_encoded_bytes().starts_with(b"/") {
+        return Ok(path.to_owned());
+    }
     std::path::absolute(path).map_err(|e| Arc::new(e) as Failure)
 }
 

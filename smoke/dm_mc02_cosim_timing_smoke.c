@@ -3,6 +3,7 @@
 #define GPIOC_MODER (*(volatile uint32_t *)0x58020800u)
 #define GPIOC_BSRR (*(volatile uint32_t *)0x58020818u)
 #define SPI_CR1    (*(volatile uint32_t *)0x40003800u)
+#define SPI_CR2    (*(volatile uint32_t *)0x40003804u)
 #define SPI_SR     (*(volatile uint32_t *)0x40003814u)
 #define SPI_TXDR   (*(volatile uint32_t *)0x40003820u)
 #define SPI_RXDR   (*(volatile uint32_t *)0x40003830u)
@@ -19,6 +20,9 @@ const uint32_t vector_table[] = {
 
 static uint8_t spi_byte(uint8_t value)
 {
+    SPI_CR2 = 1;
+    SPI_CR1 = 1u;
+    SPI_CR1 = 1u | (1u << 9);
     while ((SPI_SR & (1u << 1)) == 0) {
     }
     SPI_TXDR = value;
@@ -57,10 +61,10 @@ void Reset_Handler(void)
 
     GPIOC_MODER = (GPIOC_MODER & ~((3u << 0) | (3u << 6))) |
                   (1u << 0) | (1u << 6);
-    SPI_CR1 = 1;
     result[0] = RESULT_MARKER;
     write_byte(1, 0x7c, 0x00); /* accelerometer normal power mode */
     write_byte(1, 0x7d, 0x04); /* accelerometer enabled */
+    write_byte(1, 0x41, 0x00); /* +/-3 g for the expected 0.5 g readback */
     write_byte(8, 0x11, 0x00); /* gyro normal mode */
     /* The host queues an IMU frame for virtual t=1 ms before this guest is
      * resumed. These reads must still observe the power-on sample. */

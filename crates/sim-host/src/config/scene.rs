@@ -4,7 +4,7 @@
 use super::{
     assertions::{data_hex, member, parse_assertion, required, string, unsigned},
     yaml::{
-        fields, identifier, load_document, parse_time, text_bytes, ManifestError, Mapping, Value,
+        ManifestError, Mapping, Value, fields, identifier, load_document, parse_time, text_bytes,
     },
 };
 use crate::{
@@ -93,7 +93,7 @@ fn list<'a>(value: &'a Value, maximum: usize, label: &str) -> Result<&'a [Value]
         })
 }
 
-fn option_u64(
+pub(crate) fn option_u64(
     mapping: &Mapping,
     key: &str,
     default: u64,
@@ -105,8 +105,8 @@ fn option_u64(
         .unwrap_or(Ok(default))
 }
 
-#[cfg(any(feature = "devices", feature = "mujoco", feature = "gazebo"))]
-fn finite_number(value: &Value, label: &str) -> Result<f64> {
+#[cfg(any(feature = "devices", feature = "mujoco", feature = "gazebo", all(target_os = "linux", feature = "machine")))]
+pub(crate) fn finite_number(value: &Value, label: &str) -> Result<f64> {
     let number = match value {
         Value::Float(number) => *number,
         Value::Integer(number) => number.to_string().parse::<f64>().map_err(error)?,
@@ -120,7 +120,7 @@ fn finite_number(value: &Value, label: &str) -> Result<f64> {
 }
 
 #[cfg(any(feature = "devices", feature = "mujoco", feature = "gazebo"))]
-fn native_name<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
+pub(crate) fn native_name<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
     let name = string(value, label)?;
     if name.is_empty() || name.len() > 4096 || name.contains('\0') {
         return Err(error(format!(
@@ -172,7 +172,7 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
             })
         }
         #[cfg(feature = "referee")]
-        "device.referee" => {
+        crate::devices::REFEREE_KIND => {
             let options = Value::Mapping(
                 mapping
                     .iter()
@@ -335,99 +335,8 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
             })
         }
         #[cfg(feature = "devices")]
-        "device.dji-m3508" => {
-            use crate::{
-                devices::dji::DeviceOptions,
-                physics::factory::{M3508Options, MotorPlant},
-            };
-            let mut mandatory = vec!["kind", "motor_id", "plant"];
-            match member(mapping, "plant").and_then(Value::as_str) {
-                Some("joint") => mandatory.push("joint"),
-                Some("fixed-rotor" | "rigid-rotor") => {
-                    mandatory.extend(["position_rad", "velocity_rad_s"]);
-                }
-                _ => {}
-            }
-            fields(
-                value,
-                &[
-                    "kind",
-                    "motor_id",
-                    "plant",
-                    "position_rad",
-                    "velocity_rad_s",
-                    "joint",
-                    "gear_ratio",
-                    "torque_per_amp",
-                    "command_timeout",
-                    "feedback_period",
-                    "temperature_c",
-                ],
-                &mandatory,
-                name,
-            )?;
-            let number = |key: &str, default: f64| {
-                member(mapping, key)
-                    .map(|value| finite_number(value, key))
-                    .unwrap_or(Ok(default))
-            };
-            let time = |key: &str, default: u64| {
-                member(mapping, key)
-                    .map(|value| parse_time(value, key, false))
-                    .unwrap_or(Ok(default))
-            };
-            let device = DeviceOptions {
-                motor_id: unsigned(required(mapping, "motor_id"), 8, "motor_id")? as u8,
-                torque_per_amp: number("torque_per_amp", 0.02)?,
-                command_timeout_ns: time("command_timeout", 100_000_000)?,
-                feedback_period_ns: time("feedback_period", 1_000_000)?,
-                temperature_c: option_u64(mapping, "temperature_c", 25, 255, "temperature_c")?
-                    as u8,
-            };
-            let plant = match string(required(mapping, "plant"), "motor plant")? {
-                "joint" => {
-                    if member(mapping, "position_rad").is_some()
-                        || member(mapping, "velocity_rad_s").is_some()
-                    {
-                        return Err(error("joint motor initial state belongs to its world"));
-                    }
-                    MotorPlant::Joint {
-                        joint: native_name(required(mapping, "joint"), "joint name")?.into(),
-                        gear_ratio: number(
-                            "gear_ratio",
-                            crate::devices::dji::joints::M3508_P19_RATIO,
-                        )?,
-                    }
-                }
-                kind @ ("fixed-rotor" | "rigid-rotor") => {
-                    if member(mapping, "joint").is_some() || member(mapping, "gear_ratio").is_some()
-                    {
-                        return Err(error("joint and gear_ratio require plant joint"));
-                    }
-                    let position_rad =
-                        finite_number(required(mapping, "position_rad"), "position_rad")?;
-                    let velocity_rad_s =
-                        finite_number(required(mapping, "velocity_rad_s"), "velocity_rad_s")?;
-                    if kind == "fixed-rotor" {
-                        MotorPlant::FixedRotor {
-                            position_rad,
-                            velocity_rad_s,
-                        }
-                    } else {
-                        MotorPlant::RigidRotor(crate::physics::rotor::RotorOptions {
-                            initial_position: position_rad,
-                            initial_velocity: velocity_rad_s,
-                            ..Default::default()
-                        })
-                    }
-                }
-                _ => {
-                    return Err(error(
-                        "motor plant must be fixed-rotor, rigid-rotor or joint",
-                    ))
-                }
-            };
-            HostOptions::M3508(M3508Options { device, plant })
+        crate::devices::M3508_KIND => {
+            HostOptions::M3508(crate::devices::dji::config::parse_options(value, name)?)
         }
         #[cfg(all(target_os = "linux", feature = "host-processes"))]
         "app.host-processes" => {
@@ -458,7 +367,18 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
         "machine.qemu" => {
             fields(
                 value,
-                &["kind", "model", "firmware", "uarts", "remote", "adc"],
+                &[
+                    "kind",
+                    "model",
+                    "firmware",
+                    "uarts",
+                    "remote",
+                    "adc",
+                    "board-profile",
+                    "bmi-spi",
+                    "imu-stationary",
+                    "imu-up",
+                ],
                 &["kind", "firmware"],
                 name,
             )?;
@@ -476,6 +396,44 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
             } else {
                 _base_dir.join(firmware)
             });
+            if let Some(profile) = member(mapping, "board-profile") {
+                options.board_profile = match string(profile, "board-profile")? {
+                    "STM32H723-MINIMAL" => crate::board_launch::BoardProfile::Minimal,
+                    "DM-MC02" => crate::board_launch::BoardProfile::DmMc02,
+                    "STM32H723-EVAL" => crate::board_launch::BoardProfile::Eval,
+                    _ => {
+                        return Err(error(
+                            "board-profile must be STM32H723-MINIMAL, DM-MC02 or STM32H723-EVAL",
+                        ));
+                    }
+                };
+            }
+            if let Some(spi) = member(mapping, "bmi-spi") {
+                options.bmi_spi = unsigned(spi, 2, "bmi-spi")? as u8;
+                if options.board_profile == crate::board_launch::BoardProfile::Minimal {
+                    return Err(error("STM32H723-MINIMAL has no BMI088"));
+                }
+            }
+            if let Some(stationary) = member(mapping, "imu-stationary") {
+                if stationary.as_bool() != Some(true) {
+                    return Err(error("imu-stationary must be true when specified"));
+                }
+                options.imu_input = crate::board_launch::ImuInput::Stationary;
+            }
+            if let Some(up) = member(mapping, "imu-up") {
+                let values = up
+                    .as_sequence()
+                    .filter(|values| values.len() == 3)
+                    .ok_or_else(|| error("imu-up requires three finite components"))?;
+                options.imu_up = [
+                    finite_number(&values[0], "imu-up")?,
+                    finite_number(&values[1], "imu-up")?,
+                    finite_number(&values[2], "imu-up")?,
+                ];
+                options.imu_input = crate::board_launch::ImuInput::Up;
+            }
+            options.board_profile.validate_imu(options.bmi_spi, options.imu_input, options.imu_up)
+                .map_err(error)?;
             options.remote = member(mapping, "remote")
                 .map(|value| {
                     value
@@ -497,6 +455,8 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
                     .iter()
                     .map(|v| string(v, "QEMU UART").map(str::to_owned))
                     .collect::<Result<_>>()?;
+            } else if options.board_profile.uarts().is_empty() {
+                options.uarts.clear();
             }
             HostOptions::Qemu(options)
         }
@@ -649,7 +609,7 @@ fn parse_node(name: &str, value: &Value, _base_dir: &Path) -> Result<NodeSpec<Ho
         _ => {
             return Err(error(format!(
                 "node {name}: unregistered component kind {kind:?}"
-            )))
+            )));
         }
     };
     Ok(NodeSpec::new(name, kind, options))

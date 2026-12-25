@@ -8,6 +8,7 @@
 
 #define CR1_RE (1u << 2)
 #define CR1_TE (1u << 3)
+#define CR1_UE (1u << 0)
 #define ISR_RXNE (1u << 5)
 
 void Reset_Handler(void);
@@ -20,7 +21,7 @@ const uint32_t vector_table[] = {
 
 void Reset_Handler(void)
 {
-    USART1_CR1 = CR1_RE | CR1_TE;
+    USART1_CR1 = CR1_UE | CR1_RE | CR1_TE;
     RESULT[0] = 0x55415231u; /* UAR1 */
     USART1_TDR = 'O';
     while ((USART1_ISR & ISR_RXNE) == 0) {

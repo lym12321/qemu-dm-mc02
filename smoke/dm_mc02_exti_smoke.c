@@ -1,6 +1,8 @@
 #include <stdint.h>
 
 #define EXTI_RTSR1  (*(volatile uint32_t *)0x58000000u)
+#define GPIOA_MODER (*(volatile uint32_t *)0x58020000u)
+#define GPIOA_PUPDR (*(volatile uint32_t *)0x5802000cu)
 #define EXTI_FTSR1  (*(volatile uint32_t *)0x58000004u)
 #define EXTI_SWIER1 (*(volatile uint32_t *)0x58000008u)
 #define EXTI_PR1    (*(volatile uint32_t *)0x58000088u)
@@ -46,6 +48,21 @@ void Reset_Handler(void)
 {
     RESULT[0] = MARKER;
     RESULT[1] = 0;
+    GPIOA_MODER &= ~3u;
+    GPIOA_PUPDR = (GPIOA_PUPDR & ~3u) | 2u;
+    EXTI_RTSR1 = 1;
+    GPIOA_PUPDR ^= 3u;
+    if (EXTI_C1IMR1 != 0xffc00000u || EXTI_PR1) {
+        RESULT[0] = 0xbad00001u;
+    }
+    GPIOA_PUPDR ^= 3u;
+    EXTI_C1IMR1 |= 1;
+    GPIOA_PUPDR ^= 3u;
+    if (EXTI_PR1 != 1) {
+        RESULT[0] = 0xbad00002u;
+    }
+    EXTI_PR1 = 1;
+    EXTI_RTSR1 = 0;
     EXTI_FTSR1 = LINE | LINE14;
     EXTI_C1IMR1 = LINE | LINE14;
     NVIC_ISER1 = 1u << (IRQ - 32u);

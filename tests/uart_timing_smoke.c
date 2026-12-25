@@ -122,6 +122,16 @@ static int test_boundaries_and_invalid_values(void)
 
 int main(void)
 {
+    /* UART5 at 100 kbaud with eight data bits, even parity and one stop. */
+    CHECK(dm_uart_frame_timing(120000000, 1200, 0, 0x140d, 0).frame_duration_ns
+          == 110000);
+    CHECK(dm_uart_frame_timing(120000000, 1200, 0, 1u << 28, 2u << 12)
+          .frame_duration_ns == 100000);
+    CHECK(dm_uart_frame_timing(120000000, 1200, 0, 0, 3u << 12)
+          .frame_duration_ns == 105000);
+    CHECK(dm_uart_frame_timing(120000000, 1200, 0, 0, 1u << 12)
+          .frame_duration_ns == 95000);
+
     if (test_prescaler_table() != EXIT_SUCCESS ||
         test_oversampling() != EXIT_SUCCESS ||
         test_boundaries_and_invalid_values() != EXIT_SUCCESS) {

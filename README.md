@@ -1,4 +1,4 @@
-# DM-MC02 QEMU
+# DM-MC02 仿真后端
 
 **可组合的嵌入式固件协同仿真工具，当前真实机器为 STM32H723 / DM-MC02。**
 
@@ -6,6 +6,19 @@
 CAN/UART、虚拟设备与原生物理世界。宿主 CLI、运行时和 API 使用 Rust；运行产品不需要 Python。
 QEMU、MuJoCo、Gazebo 与 ROS 2 继续使用各自的原生实现。
 模型用于功能验证，不提供完整硅级、电气时序、整机 migration 或硬实时保证。
+
+桌面实验台已拆到独立的 `dm-mc02-lab` 仓库，由 Tauri 提供可直接打开的窗口。
+本仓库维护仿真、CLI、ELF 加载、QEMU 生命周期和 Lab HTTP/WebSocket 协议；
+界面源码、浏览器验收和桌面打包由 Lab 仓库维护。
+两个仓库可以并列检出，桌面接入使用：
+
+```powershell
+.\target\release\sim.exe lab serve --port 0 --assets-dir ..\dm-mc02-lab\src
+```
+
+启动与关闭合同见 [桌面后端协议](docs/LAB_PROTOCOL.md)。`sim lab web` 继续使用内嵌的
+旧版界面快照，`sim/lab/static` 不再作为新界面的日常开发目录；更新快照时使用 Lab
+仓库的 `tools/sync-legacy-assets.ps1`。后端无需依赖 Node.js 或 Tauri 即可构建运行。
 
 | 入口 | 用途 |
 | --- | --- |

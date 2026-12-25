@@ -63,7 +63,7 @@ void Reset_Handler(void)
     GPIOD_ODR &= ~(1u << RS485_DE_PIN);
 
     /* RS485 driver enable is active high: DEM=1, DEP=0. */
-    USART2_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART2_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     USART2_CR3 = USART_CR3_DEM;
     RESULT[1] = USART2_CR3;
     RESULT[2] = GPIOD_MODER;

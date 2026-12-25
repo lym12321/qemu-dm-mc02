@@ -48,6 +48,8 @@ static void test_profile(void)
 {
     const DmMc02BoardProfile *board = dm_mc02_board_dm_mc02();
     const DmMc02BoardProfile *eval = dm_mc02_board_lookup("STM32H723-EVAL");
+    const DmMc02BoardProfile *minimal =
+        dm_mc02_board_lookup("STM32H723-MINIMAL");
     Error *err = NULL;
 
     CHECK(board != NULL);
@@ -57,6 +59,31 @@ static void test_profile(void)
     CHECK(dm_mc02_board_lookup("DM-MC02") == board);
     CHECK(eval != NULL);
     CHECK(eval != board);
+    CHECK(minimal != NULL && minimal->minimal);
+    CHECK(dm_mc02_board_stm32h723_minimal() == minimal);
+    CHECK(dm_mc02_board_validate(minimal, &err));
+    CHECK(err == NULL);
+    CHECK(minimal->soc == board->soc);
+    CHECK(minimal->timer_count == 0 && minimal->uart_count == 0 &&
+          minimal->fdcan_count == 0);
+    CHECK(minimal->spi_cs_route_count == 0 &&
+          minimal->flash_profile_count == 0);
+    CHECK(minimal->devices.bmi_spi_controller == 0);
+    CHECK(minimal->irqs.spi1 == 0 && minimal->irqs.spi2 == 0);
+    {
+        DmMc02BoardGpioState gpio[DM_MC02_BOARD_GPIO_BANK_COUNT] = { 0 };
+        DmMc02BoardSignals signals;
+        uint32_t selected_mask = UINT32_MAX;
+
+        CHECK(dm_mc02_board_decode_gpio_outputs(
+            minimal, gpio, ARRAY_SIZE(gpio), 0, &signals));
+        CHECK(signals.power_gpio_odr == 0 && !signals.led_high &&
+              !signals.buzzer_gpio_output);
+        CHECK(dm_mc02_board_decode_spi_selected_mask(
+            minimal, gpio, ARRAY_SIZE(gpio), 1, 4, &selected_mask));
+        CHECK(selected_mask == 0);
+    }
+    CHECK(dm_mc02_board_lookup("invalid") == NULL);
     CHECK(strcmp(board->soc->cpu_type,
                 DM_MC02_ARMV7M_CORTEX_M7_CPU_TYPE) == 0);
     CHECK(strcmp(eval->soc->cpu_type,
@@ -64,6 +91,11 @@ static void test_profile(void)
     CHECK(dm_mc02_board_validate(eval, &err));
     CHECK(err == NULL);
     CHECK(eval->soc == board->soc);
+    CHECK(board->irqs.spi1 == 35 && board->irqs.spi2 == 36);
+    CHECK(board->devices.bmi_int[0].bank == 4 && board->devices.bmi_int[0].pin == 10);
+    CHECK(board->devices.bmi_int[2].bank == 4 && board->devices.bmi_int[2].pin == 12);
+    CHECK(eval->devices.bmi_int[0].bank == DM_MC02_BOARD_PIN_NONE);
+    CHECK(eval->devices.bmi_int[2].bank == DM_MC02_BOARD_PIN_NONE);
     CHECK(eval->uart_count == 2);
     CHECK(eval->fdcan_count == 1);
     CHECK(board->flash_profile_count == 1);

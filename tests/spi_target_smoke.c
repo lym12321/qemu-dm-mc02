@@ -12,8 +12,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#define SPI_CR1  0x00
+#define SPI_CR2  0x04
+#define SPI_CFG1 0x08
+#define SPI_IER  0x10
+#define SPI_SR   0x14
+#define SPI_IFCR 0x18
 #define SPI_TXDR 0x20
 #define SPI_RXDR 0x30
+#define SPI_SPE    (1u << 0)
+#define SPI_CSTART (1u << 9)
+#define SPI_RXDMAEN (1u << 14)
+#define SPI_TXDMAEN (1u << 15)
+#define SPI_EOT    (1u << 3)
 
 /* Keep this test independent of the full QEMU system link.  No DMA channel is
  * configured, so the SPI core exercises its direct MMIO target path. */
@@ -45,8 +56,9 @@ void memory_region_init_io(MemoryRegion *mr, Object *owner,
 
 void qemu_set_irq(qemu_irq irq, int level)
 {
-    (void)irq;
-    (void)level;
+    if (irq) {
+        *(int *)irq = level;
+    }
 }
 
 int64_t qemu_clock_get_ns(QEMUClockType type)
@@ -160,13 +172,22 @@ static void test_core_dispatch(void)
     CHECK(probes[0].selected && !probes[1].selected);
     CHECK(probes[0].last_mask == 1u && probes[1].last_mask == 1u);
 
+    CHECK(spi_read(&spi, SPI_CR1) == 0);
     spi_write(&spi, SPI_TXDR, 0x12u);
+    CHECK(probes[0].transfer_count == 0);
+    spi_write(&spi, SPI_CR1, SPI_SPE);
+    spi_write(&spi, SPI_TXDR, 0x12u);
+    CHECK(probes[0].transfer_count == 0);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
+    spi_write(&spi, SPI_TXDR, 0x12u);
+    CHECK(spi_read(&spi, SPI_SR) & SPI_EOT);
     CHECK(probes[0].transfer_count == 1);
     CHECK(probes[1].transfer_count == 0);
     CHECK(probes[0].last_tx == 0x12u);
     CHECK(spi_read(&spi, SPI_RXDR) == (0x12u ^ 0xa5u));
 
     dm_mc02_spi_select_mask(&spi, 0u);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x34u);
     CHECK(probes[0].transfer_count == 1 && probes[1].transfer_count == 0);
     CHECK(spi_read(&spi, SPI_RXDR) == 0);
@@ -174,17 +195,59 @@ static void test_core_dispatch(void)
     dm_mc02_spi_select_mask(&spi, 3u);
     CHECK(probes[0].select_count == 3 && probes[1].select_count == 3);
     CHECK(probes[0].selected && probes[1].selected);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x56u);
     CHECK(probes[0].transfer_count == 1 && probes[1].transfer_count == 0);
     CHECK(spi_read(&spi, SPI_RXDR) == 0);
 
     dm_mc02_spi_select_mask(&spi, 2u);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x78u);
     CHECK(probes[1].transfer_count == 1);
     CHECK(probes[1].last_tx == 0x78u);
     CHECK(spi_read(&spi, SPI_RXDR) == (0x78u ^ 0xa5u));
     CHECK(probes[1].last_timestamp_ns >= probes[0].last_timestamp_ns);
 
+    dm_mc02_spi_cleanup(&spi);
+}
+
+static void test_eot_irq(void)
+{
+    DmMc02Spi spi;
+    int level = -1;
+
+    dm_mc02_spi_state_init(&spi);
+    dm_mc02_spi_init(&spi, NULL, "spi-eot-irq", false);
+    dm_mc02_spi_set_irq(&spi, (qemu_irq)&level);
+    CHECK(level == 0);
+    spi_write(&spi, SPI_CR2, 1);
+    spi_write(&spi, SPI_CR1, SPI_SPE);
+    spi_write(&spi, SPI_CFG1, SPI_RXDMAEN | SPI_TXDMAEN);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
+    spi_write(&spi, SPI_TXDR, 0x12);
+    CHECK(spi_read(&spi, SPI_SR) & SPI_EOT);
+    CHECK(spi_read(&spi, SPI_CR1) == SPI_SPE);
+    CHECK(level == 0);
+
+    /* HAL enables EOTIE from the RX DMA completion callback. */
+    spi_write(&spi, SPI_IER, SPI_EOT);
+    CHECK(level == 1);
+    CHECK(spi_read(&spi, SPI_IER) == SPI_EOT);
+    spi_write(&spi, SPI_IER, 0);
+    CHECK(level == 0);
+    spi_write(&spi, SPI_IER, SPI_EOT);
+    CHECK(level == 1);
+    spi_write(&spi, SPI_IFCR, SPI_EOT);
+    CHECK(level == 0);
+    CHECK(!(spi_read(&spi, SPI_SR) & SPI_EOT));
+
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
+    CHECK(level == 0);
+    spi_write(&spi, SPI_TXDR, 0x34);
+    CHECK(level == 1);
+    dm_mc02_spi_reset(&spi);
+    CHECK(level == 0);
+    CHECK(spi_read(&spi, SPI_IER) == 0);
     dm_mc02_spi_cleanup(&spi);
 }
 
@@ -203,18 +266,23 @@ static void test_bmi088_boundary(void)
     dm_mc02_spi_set_target(&spi, 0, &target);
 
     dm_mc02_spi_select_mask(&spi, 1u);
+    spi_write(&spi, SPI_CR2, 1);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x80u);
     CHECK(spi_read(&spi, SPI_RXDR) == 0);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x00u);
     CHECK(spi_read(&spi, SPI_RXDR) == 0x0fu);
 
     /* CS deassertion must discard a partial command before the next one. */
     dm_mc02_spi_select_mask(&spi, 0u);
     dm_mc02_spi_select_mask(&spi, 1u);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x80u);
     CHECK(spi_read(&spi, SPI_RXDR) == 0);
     dm_mc02_spi_select_mask(&spi, 0u);
     dm_mc02_spi_select_mask(&spi, 1u);
+    spi_write(&spi, SPI_CR1, SPI_SPE | SPI_CSTART);
     spi_write(&spi, SPI_TXDR, 0x00u);
     CHECK(spi_read(&spi, SPI_RXDR) == 0);
 
@@ -314,6 +382,7 @@ static void test_nor_core_boundary(void)
 int main(void)
 {
     test_core_dispatch();
+    test_eot_irq();
     test_bmi088_boundary();
     test_nor_core_boundary();
     puts("RESULT: SPI target dispatch smoke passed");

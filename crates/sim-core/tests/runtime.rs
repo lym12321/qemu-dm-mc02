@@ -28,6 +28,7 @@ enum DispatchBehavior {
 #[derive(Clone, Default)]
 struct Options {
     capabilities: Vec<Capability>,
+    tick_ns: Option<u64>,
     ports: Vec<PortSpec>,
     fail_at: Option<&'static str>,
     wrong_target: bool,
@@ -75,6 +76,16 @@ impl Machine<u32, String> for Probe {
     }
 }
 impl Stepper<u32, String> for Probe {
+    fn preflight_step(&mut self, step: &StepContext, _: &Context<u32, String>) -> Result<()> {
+        if let Some(tick) = self.options.tick_ns {
+            self.record("preflight")?;
+            if !step.dt_ns.is_multiple_of(tick) {
+                return Err(failure("unaligned physics interval"));
+            }
+        }
+        Ok(())
+    }
+
     fn step(
         &mut self,
         step: &StepContext,
@@ -391,6 +402,29 @@ fn machine_phases_are_global_and_preflight_failure_prevents_requests() {
         assert_eq!(sim.t_sim_ns(), if failed { 0 } else { 10 });
         assert_eq!(result.is_err(), failed);
     }
+}
+
+#[test]
+fn input_cut_rejected_by_stepper_prevents_machine_requests() {
+    let mut world = node("world", vec![Capability::Step]);
+    world.options.tick_ns = Some(5);
+    let (mut sim, log) = simulation(
+        vec![
+            node("cpu", vec![Capability::Machine]),
+            input_node("stimulus", vec![]),
+            world,
+        ],
+        options(),
+    );
+    sim.start(None).unwrap();
+    sim.schedule_input(ep("stimulus.tx"), 1, Some(13)).unwrap();
+    sim.step(None, None).unwrap();
+    log.borrow_mut().clear();
+    let error = sim.step(None, None).unwrap_err();
+    assert!(error.to_string().contains("unaligned physics interval"));
+    assert_eq!(*log.borrow(), ["cpu:prepare", "world:preflight"]);
+    assert_eq!(sim.t_sim_ns(), 10);
+    assert_eq!(sim.step_id(), 1);
 }
 
 #[test]

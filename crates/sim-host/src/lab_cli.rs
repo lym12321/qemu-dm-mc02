@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+use sim_host::board_launch::{BoardProfile, parse_vector};
+
 #[derive(Args)]
 pub struct Options {
     #[command(subcommand)]
@@ -31,6 +33,9 @@ enum Command {
     /// Start the local browser board workbench.
     #[cfg(feature = "web")]
     Web(WebOptions),
+    /// Serve a desktop-owned Lab frontend until its stdin pipe closes.
+    #[cfg(feature = "web")]
+    Serve(ServeOptions),
     /// Print a native debugger attach configuration.
     Ide(IdeOptions),
 }
@@ -47,19 +52,6 @@ impl From<Startup> for StartupMode {
             Startup::Run => Self::Run,
             Startup::WaitGdb => Self::WaitGdb,
             Startup::User => Self::User,
-        }
-    }
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum Imu {
-    Off,
-    Stationary,
-}
-impl From<Imu> for ImuMode {
-    fn from(value: Imu) -> Self {
-        match value {
-            Imu::Off => Self::Off,
-            Imu::Stationary => Self::Stationary,
         }
     }
 }
@@ -81,7 +73,13 @@ struct LaunchOptions {
     adc: Option<bool>,
     /// IMU input fixture: a stationary board or no supplied samples.
     #[arg(long, value_enum)]
-    imu: Option<Imu>,
+    imu: Option<ImuMode>,
+    #[arg(long = "board-profile", value_enum)]
+    board_profile: Option<BoardProfile>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+    bmi_spi: Option<u8>,
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_vector)]
+    imu_up: Option<[f64; 3]>,
     #[arg(long)]
     qemu: Option<PathBuf>,
     /// Active host deadline including startup; cleanup has separate budgets.
@@ -118,15 +116,69 @@ struct WebOptions {
 #[cfg(feature = "web")]
 impl WebOptions {
     fn project(&self) -> Result<(LabProject, Option<Arc<ProjectFile>>), LaunchError> {
-        let (mut project, file) = merged(&self.launch, false, false)?;
-        if self.watch {
-            project.watch_elf = true;
-        }
-        if self.no_watch {
-            project.watch_elf = false;
-        }
-        project.validate().map_err(admission)?;
-        Ok((project, file))
+        web_project(&self.launch, self.watch, self.no_watch)
+    }
+}
+#[cfg(feature = "web")]
+#[derive(Args)]
+struct ServeOptions {
+    #[command(flatten)]
+    launch: LaunchOptions,
+    /// Restart automatically when the local ELF changes.
+    #[arg(long, conflicts_with = "no_watch")]
+    watch: bool,
+    /// Disable ELF watching saved in the project.
+    #[arg(long)]
+    no_watch: bool,
+    /// Loopback HTTP port; zero chooses an available port.
+    #[arg(long, default_value = "0")]
+    port: u16,
+    /// Directory containing the complete Lab frontend asset snapshot.
+    #[arg(long)]
+    assets_dir: PathBuf,
+}
+#[cfg(feature = "web")]
+fn web_project(
+    launch: &LaunchOptions,
+    watch: bool,
+    no_watch: bool,
+) -> Result<(LabProject, Option<Arc<ProjectFile>>), LaunchError> {
+    let (mut project, file) = merged(launch, false, false)?;
+    if watch {
+        project.watch_elf = true;
+    }
+    if no_watch {
+        project.watch_elf = false;
+    }
+    project.validate().map_err(admission)?;
+    Ok((project, file))
+}
+#[cfg(feature = "web")]
+fn web_session_options(
+    launch: LaunchOptions,
+    project: LabProject,
+    file: Option<Arc<ProjectFile>>,
+) -> sim_host::lab::session::SessionOptions {
+    sim_host::lab::session::SessionOptions {
+        firmware: project.firmware.clone(),
+        qemu: launch.qemu,
+        timeout: Duration::from_secs_f64(project.timeout_secs),
+        startup_timeout: Duration::from_secs_f64(project.startup_timeout_secs),
+        qmp_path: launch.qmp,
+        gdb_port: project.gdb_port,
+        usbip: project.usbip,
+        project: file,
+        launch: Some(project),
+    }
+}
+#[cfg(feature = "web")]
+fn web_error(error: sim_host::lab::session::SessionError) -> LaunchError {
+    LaunchError {
+        code: error_code(&error.primary),
+        message: std::iter::once(error.to_string())
+            .chain(error.notes)
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 #[derive(Args)]
@@ -192,6 +244,16 @@ fn merged(
     if let Some(hold) = args.user_hold_ms {
         project.user_hold_ms = hold;
     }
+    if let Some(profile) = args.board_profile {
+        project.board_profile = profile;
+        if file.is_none() {
+            project.uarts.retain(|port| profile.uarts().contains(&port.as_str()));
+            project.cans.retain(|port| profile.cans().contains(&port.as_str()));
+            if profile == BoardProfile::Minimal {
+                project.imu = ImuMode::Off;
+            }
+        }
+    }
     if !args.uarts.is_empty() {
         project.uarts = args.uarts.clone();
     }
@@ -202,7 +264,14 @@ fn merged(
         project.adc = adc;
     }
     if let Some(imu) = args.imu {
-        project.imu = imu.into();
+        project.imu = imu;
+    }
+    if let Some(spi) = args.bmi_spi {
+        project.bmi_spi = spi;
+    }
+    if let Some(up) = args.imu_up {
+        project.imu_up = up;
+        project.imu = ImuMode::Up;
     }
     if let Some(timeout) = args.timeout {
         project.timeout_secs = timeout.as_secs_f64();
@@ -222,7 +291,6 @@ fn merged(
     if args.no_usbip {
         project.usbip = None;
     }
-    project.validate().map_err(admission)?;
     Ok((project, file))
 }
 
@@ -234,27 +302,24 @@ pub fn run(options: Options) -> Result<i32, LaunchError> {
             let (project, file) = args.project()?;
             let signals = Signals::new().map_err(admission)?;
             sim_host::lab::web::run_web(
-                sim_host::lab::session::SessionOptions {
-                    firmware: project.firmware.clone(),
-                    qemu: args.launch.qemu,
-                    timeout: Duration::from_secs_f64(project.timeout_secs),
-                    startup_timeout: Duration::from_secs_f64(project.startup_timeout_secs),
-                    qmp_path: args.launch.qmp,
-                    gdb_port: project.gdb_port,
-                    usbip: project.usbip,
-                    project: file,
-                    launch: Some(project),
-                },
+                web_session_options(args.launch, project, file),
                 args.port,
                 signals.cancelled.clone(),
             )
-            .map_err(|error| LaunchError {
-                code: error_code(&error.primary),
-                message: std::iter::once(error.to_string())
-                    .chain(error.notes)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            })?;
+            .map_err(web_error)?;
+            Ok(0)
+        }
+        #[cfg(feature = "web")]
+        Command::Serve(args) => {
+            let (project, file) = web_project(&args.launch, args.watch, args.no_watch)?;
+            let signals = Signals::new().map_err(admission)?;
+            sim_host::lab::web::run_serve(
+                web_session_options(args.launch, project, file),
+                args.port,
+                &args.assets_dir,
+                signals.cancelled.clone(),
+            )
+            .map_err(web_error)?;
             Ok(0)
         }
         Command::Ide(args) => {
@@ -366,6 +431,12 @@ mod tests {
             "--adc=false",
             "--imu",
             "off",
+            "--imu-up",
+            "0,1,0",
+            "--board-profile",
+            "STM32H723-MINIMAL",
+            "--bmi-spi",
+            "1",
             "--elf",
             "override.elf",
         ])
@@ -375,7 +446,12 @@ mod tests {
             (merged.timeout_secs, merged.gdb_port, merged.adc),
             (60.5, None, false)
         );
-        assert_eq!(merged.imu, ImuMode::Off);
+        assert_eq!(merged.imu, ImuMode::Up);
+        assert_eq!(
+            merged.board_profile,
+            sim_host::board_launch::BoardProfile::Minimal
+        );
+        assert_eq!(merged.bmi_spi, 1);
         assert_eq!(
             merged.firmware.unwrap(),
             std::env::current_dir().unwrap().join("override.elf")
@@ -407,6 +483,23 @@ mod tests {
             merged(&args.launch, true, args.paused).unwrap().0.startup,
             StartupMode::WaitGdb
         );
+    }
+    #[cfg(feature = "web")]
+    #[test]
+    fn desktop_requires_assets_and_allows_ephemeral_port_without_changing_web() {
+        #[derive(Parser)]
+        struct LabCli {
+            #[command(flatten)]
+            options: Options,
+        }
+        assert!(LabCli::try_parse_from(["sim", "serve"]).is_err());
+        let args = LabCli::parse_from(["sim", "serve", "--assets-dir", "frontend", "--port", "0"]);
+        let Command::Serve(args) = args.options.command else {
+            panic!("expected serve")
+        };
+        assert_eq!(args.port, 0);
+        assert_eq!(args.assets_dir, PathBuf::from("frontend"));
+        assert!(LabCli::try_parse_from(["sim", "web", "--port", "0"]).is_err());
     }
     #[cfg(feature = "web")]
     #[test]

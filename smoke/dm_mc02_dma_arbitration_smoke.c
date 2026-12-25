@@ -84,7 +84,7 @@ void Reset_Handler(void)
     for (unsigned i = 0; i < 8; ++i) {
         RESULT[i] = 0;
     }
-    USART1_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART1_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     configure_tx();
     USART1_CR3 = USART_CR3_DMAT;
     RESULT[0] = ARB_TX_READY;

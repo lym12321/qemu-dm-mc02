@@ -25,6 +25,31 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def validate_build_identity(path, root_commit, native_commit, binary, sim, profile):
+    try:
+        identity = json.loads(path.read_text(encoding="utf-8"))
+    except (AttributeError, OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"release build identity is unreadable: {path}") from error
+    if (not isinstance(identity, dict) or
+            identity.get("schema") != "dm-mc02/release-build/1" or
+            identity.get("root_commit") != root_commit or
+            identity.get("native_commit") != native_commit or
+            identity.get("profile") != profile):
+        raise ValueError("release build identity does not match the source or package profile")
+    if (identity.get("qemu") != {"file": binary.name, "sha256": digest(binary)} or
+            identity.get("sim") != {"file": sim.name, "sha256": digest(sim)}):
+        raise ValueError("release build identity does not match the QEMU and sim binaries")
+    build_dir = binary.parent
+    meson_cmdline = build_dir / "meson-private/cmd_line.txt"
+    if (not meson_cmdline.is_file() or
+            identity.get("qemu_build_config_sha256") != digest(meson_cmdline)):
+        raise ValueError("release build identity does not match the QEMU configuration")
+    toolchain = build_dir / ".dm-toolchain"
+    if identity.get("qemu_toolchain_sha256") != (digest(toolchain) if toolchain.is_file() else None):
+        raise ValueError("release build identity does not match the QEMU toolchain")
+    return identity
+
+
 def source_identities(development=False):
     root_commit = command("git", "rev-parse", "HEAD", cwd=ROOT)
     native_commit = command("git", "rev-parse", "HEAD", cwd=NATIVE)
@@ -41,27 +66,29 @@ def source_identities(development=False):
         untracked = command("git", "ls-files", "--others", "--exclude-standard", cwd=ROOT)
         if untracked:
             raise ValueError("release source tree contains untracked files; use an explicit development snapshot")
-    subprocess.run(["git", "diff", "--quiet", "--ignore-submodules=all", "HEAD"],
-                   cwd=NATIVE, check=True)
+        subprocess.run(["git", "diff", "--quiet", "--ignore-submodules=all", "HEAD"],
+                       cwd=NATIVE, check=True)
     return root_commit, native_commit
 
 
-def archive_worktree(commit, directory):
+def archive_worktree(commit, directory, *, repository=None, name="dm-mc02-qemu"):
     """Explicit development evidence; never describe uncommitted bytes as HEAD."""
+    repository = ROOT if repository is None else repository
     names = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=ROOT
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=repository
     ).decode().split("\0")
-    prefix = f"dm-mc02-qemu-development-{commit}"
+    prefix = f"{name}-development-{commit}"
     archive = directory / f"{prefix}.tar.gz"
     files = {}
     with tarfile.open(archive, "w:gz", dereference=False) as output:
-        for name in sorted(set(names)):
-            path = ROOT / name
-            if not name or (not path.is_file() and not path.is_symlink()):
+        for filename in sorted(set(names)):
+            path = repository / filename
+            if not filename or (not path.is_file() and not path.is_symlink()):
                 continue
-            output.add(path, arcname=f"{prefix}/{name}", recursive=False)
-            files[name] = {"symlink": str(path.readlink())} if path.is_symlink() else digest(path)
-    manifest = directory / "development-worktree.json"
+            output.add(path, arcname=f"{prefix}/{filename}", recursive=False)
+            files[filename] = {"symlink": str(path.readlink())} if path.is_symlink() else digest(path)
+    manifest_name = "development-worktree.json" if name == "dm-mc02-qemu" else f"{name}-development-worktree.json"
+    manifest = directory / manifest_name
     manifest.write_text(json.dumps({"head": commit, "files": files}, indent=2) + "\n")
     return {"path": f"sources/{archive.name}", "head": commit,
             "uncommitted": True, "sha256": digest(archive),
@@ -174,7 +201,7 @@ def rust_provenance(sim, sources, licenses, features=()):
 
 
 def package(binary, sim, output, dll_directory=None, *, development=False, linux_full=None,
-            lab=False):
+            lab=False, windows_lab=False, build_identity=None):
     binary = binary.resolve(strict=True)
     sim = sim.resolve(strict=True)
     if not binary.is_file():
@@ -182,6 +209,9 @@ def package(binary, sim, output, dll_directory=None, *, development=False, linux
     if not sim.is_file():
         raise ValueError(f"sim must be a regular file: {sim}")
     windows = binary.suffix.lower() == ".exe"
+    if windows_lab and not windows:
+        raise ValueError("Windows Lab requires Windows binaries")
+    lab = lab or windows_lab
     if windows != (sim.suffix.lower() == ".exe"):
         raise ValueError("sim and QEMU must target the same platform")
     if windows and dll_directory is None:
@@ -193,6 +223,11 @@ def package(binary, sim, output, dll_directory=None, *, development=False, linux
     if windows and linux_full:
         raise ValueError("the full native runtime profile is Linux only")
     root_commit, native_commit = source_identities(development)
+    profile = "linux-full" if linux_full else ("windows-lab" if windows else "linux-lab") if lab else "firmware"
+    build_identity_data = None
+    if build_identity is not None:
+        build_identity_data = validate_build_identity(
+            build_identity, root_commit, native_commit, binary, sim, profile)
     output = output.absolute()
     output.mkdir(parents=True)
     (output / "bin").mkdir()
@@ -229,7 +264,8 @@ def package(binary, sim, output, dll_directory=None, *, development=False, linux
     sources.mkdir()
     source_archives = [archive_worktree(root_commit, sources) if development else
                        archive_source(ROOT, root_commit, "dm-mc02-qemu", sources),
-                       archive_source(NATIVE, native_commit, "qemu", sources)]
+                       archive_worktree(native_commit, sources, repository=NATIVE, name="qemu")
+                       if development else archive_source(NATIVE, native_commit, "qemu", sources)]
     # libfdt is linked statically; generated keycode tables are linked into QEMU.
     # Berkeley softfloat/testfloat subprojects are only used by unpublished tests.
     source_archives.extend(archive_subproject(name, sources, licenses)
@@ -238,6 +274,8 @@ def package(binary, sim, output, dll_directory=None, *, development=False, linux
         "schema": 1,
         "root_commit": root_commit,
         "native_commit": native_commit,
+        "build_identity": build_identity_data,
+        "build_identity_sha256": digest(build_identity) if build_identity_data else None,
         "qemu": {"file": f"bin/{binary.name}", "sha256": digest(binary)},
         "qemu_lock_sha256": digest(ROOT / "qemu.lock"),
         "root_license": "licenses/LICENSE" if root_license.is_file() else None,
@@ -309,13 +347,17 @@ def main():
     parser.add_argument("--ros-prefix", type=Path, default=Path("/opt/ros/jazzy"))
     parser.add_argument("--mujoco-prefix", type=Path, default=Path("/opt/mujoco-3.12.0"))
     parser.add_argument("--development-worktree", action="store_true",
-                        help="explicitly archive uncommitted root sources and mark the result as development")
+                        help="archive the current root and QEMU sources and mark the result as development")
+    parser.add_argument("--build-identity", type=Path,
+                        help="identity written after the matching native builds")
     arguments = parser.parse_args()
+    if arguments.build_identity is None and not arguments.development_worktree:
+        parser.error("--build-identity is required for release packages")
     full = dict(gazebo_prefix=arguments.gazebo_prefix, ros_prefix=arguments.ros_prefix,
                 mujoco_prefix=arguments.mujoco_prefix) if arguments.linux_full else None
     destination = package(arguments.qemu, arguments.sim, arguments.output, arguments.dll_dir,
                           development=arguments.development_worktree, linux_full=full,
-                          lab=arguments.lab)
+                          lab=arguments.lab, build_identity=arguments.build_identity)
     print(f"Release staged: {destination}")
 
 

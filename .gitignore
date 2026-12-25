@@ -28,7 +28,9 @@
 # Internal development records and local validation output are not published.
 *.md
 !/README.md
+!/plan.md
 !/docs/USAGE.md
+!/docs/LAB_PROTOCOL.md
 !/examples/can-motor/README.md
 !/LICENSE*.md
 !/COPYING*.md

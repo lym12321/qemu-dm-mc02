@@ -34,7 +34,7 @@ pub enum HostOptions {
     #[cfg(feature = "gazebo")]
     Gazebo(crate::physics::factory::GazeboOptions),
     #[cfg(feature = "devices")]
-    M3508(crate::physics::factory::M3508Options),
+    M3508(crate::devices::dji::factory::M3508Options),
     #[cfg(all(target_os = "linux", feature = "host-processes"))]
     HostProcesses(crate::processes::HostProcessesOptions),
     DigitalNet(crate::fabric::digital::DigitalNetOptions),
@@ -274,10 +274,10 @@ pub type HostSimulation = Simulation<HostOptions, HostInput, HostEvent>;
 pub type HostContext = Context<HostInput, HostEvent>;
 pub type HostRegistry = Registry<HostOptions, HostInput, HostEvent>;
 
-fn admission(message: &str) -> Failure {
+pub(crate) fn admission(message: &str) -> Failure {
     Arc::new(Error::Admission(message.into()))
 }
-fn state_error(message: &str) -> Failure {
+pub(crate) fn state_error(message: &str) -> Failure {
     Arc::new(Error::State(message.into()))
 }
 fn lower(error: crate::Failure) -> Failure {
@@ -878,11 +878,6 @@ pub fn registry() -> Result<HostRegistry> {
         crate::fabric::edge::DigitalEdgeNetFactory,
     )?;
     registry.register("net.imu", crate::fabric::imu::ImuNetFactory)?;
-    #[cfg(feature = "referee")]
-    registry.register(
-        "device.referee",
-        crate::devices::referee::factory::RefereeFactory,
-    )?;
     registry.register("net.uart", crate::fabric::uart::UartNetFactory)?;
     registry.register("device.uart-echo", crate::fabric::uart::UartEchoFactory)?;
     #[cfg(all(target_os = "linux", feature = "machine"))]
@@ -891,8 +886,8 @@ pub fn registry() -> Result<HostRegistry> {
     registry.register("physics.mujoco", crate::physics::factory::NativeFactory)?;
     #[cfg(feature = "gazebo")]
     registry.register("physics.gazebo", crate::physics::factory::NativeFactory)?;
-    #[cfg(feature = "devices")]
-    registry.register("device.dji-m3508", crate::physics::factory::M3508Factory)?;
+    #[cfg(any(feature = "devices", feature = "referee"))]
+    crate::devices::register(&mut registry)?;
     #[cfg(all(target_os = "linux", feature = "host-processes"))]
     registry.register("app.host-processes", crate::processes::HostProcessesFactory)?;
     Ok(registry)

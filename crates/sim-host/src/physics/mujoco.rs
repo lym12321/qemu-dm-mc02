@@ -61,6 +61,42 @@ impl MujocoBindings {
         Ok(())
     }
 }
+
+pub fn discover_legacy_bindings(model: &MjModel, count: usize) -> Result<MujocoBindings> {
+    use mujoco_rs::wrappers::mj_model::MjtObj;
+
+    let count = count.min(model.nu() as usize);
+    let mut joints = Vec::with_capacity(count);
+    for actuator_id in 0..count {
+        let joint_id = usize::try_from(model.actuator_trnid()[actuator_id][0])
+            .map_err(|_| admission("legacy actuator needs a named joint"))?;
+        let joint = model
+            .id_to_name(MjtObj::mjOBJ_JOINT, joint_id)
+            .ok_or_else(|| admission("legacy actuator needs a named joint"))?;
+        let actuator = model
+            .id_to_name(MjtObj::mjOBJ_ACTUATOR, actuator_id)
+            .ok_or_else(|| admission("legacy actuator must be named"))?;
+        joints.push((joint.to_string(), actuator.to_string()));
+    }
+    let sensor = |names: &[&str]| {
+        names
+            .iter()
+            .find(|name| model.name_to_id(MjtObj::mjOBJ_SENSOR, name).is_some())
+            .map(|name| (*name).to_string())
+            .ok_or_else(|| {
+                admission("legacy MuJoCo model needs named native gyro and accelerometer")
+            })
+    };
+    Ok(MujocoBindings {
+        joints,
+        imus: vec![(
+            "imu".into(),
+            sensor(&["imu_gyro", "gyro"])?,
+            sensor(&["imu_accel", "accelerometer", "accel"])?,
+        )],
+    })
+}
+
 #[derive(Clone, Copy)]
 struct JointBinding {
     position: usize,

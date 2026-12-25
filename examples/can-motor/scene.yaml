@@ -8,6 +8,8 @@ nodes:
     kind: machine.qemu
     model: dm-mc02
     firmware: ./build/firmware.elf
+    board-profile: DM-MC02
+    bmi-spi: 2
   can0:
     kind: bus.can
   motor0:

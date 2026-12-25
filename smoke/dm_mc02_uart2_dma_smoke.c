@@ -54,7 +54,7 @@ void Reset_Handler(void)
     /* USART2_DE is PD4.  The board's RS485 transceiver is active high. */
     GPIOD_MODER = (GPIOD_MODER & ~(3u << 8)) | (1u << 8);
     GPIOD_ODR |= 1u << 4;
-    USART2_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART2_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     USART2_CR3 = USART_CR3_DEM;
     USART2_TDR = 'P';
     while (!(USART2_ISR & USART_ISR_RXNE)) {

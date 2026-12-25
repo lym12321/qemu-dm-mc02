@@ -100,7 +100,7 @@ int main(void)
     CHECK(transfer(&accel_target, 0) == 0x1e);
     start_read(&gyro_target, 0x0f, false);
     CHECK(transfer(&gyro_target, 0) == 0);
-    CHECK(transfer(&gyro_target, 0) == 0);
+    CHECK(transfer(&gyro_target, 0) == 0x80); /* GYRO_BANDWIDTH */
 
     /* Default bytes have no accepted sample identity. */
     start_read(&gyro_target, 0x02, false);

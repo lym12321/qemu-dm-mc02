@@ -4,6 +4,7 @@ mod can;
 mod cosim;
 pub use crate::boards::{digital_level, gpio_pin, validate_snapshot};
 use crate::{
+    board_launch::{BoardProfile, ImuInput},
     can::EndpointId,
     fabric::{
         digital::{DigitalAttachment, DigitalSample},
@@ -12,12 +13,12 @@ use crate::{
     },
     launch,
     machine::{
-        admission, backend_error, state_error, validate_execution, NativeBackend, ProfileAdapter,
+        NativeBackend, ProfileAdapter, admission, backend_error, state_error, validate_execution,
     },
     runtime::{CanAttachment, CanConnection, HostContext, HostEvent, HostInput, HostOptions},
     transports::{fixed84, stream::StreamTransport},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sim_core::{
     BuildContext, Capability, Direction, EventTime, NodeDescription, NodeSpec, PortCategory,
     PortSpec, Result, TimeQuality, Topology,
@@ -54,13 +55,20 @@ fn options(node: &NodeSpec<HostOptions>) -> Result<&crate::machine::QemuOptions>
             "QEMU firmware path must be nonempty without NUL; GDB port requires 1..65535",
         ));
     }
+    options.board_profile.validate_imu(options.bmi_spi, options.imu_input, options.imu_up)
+        .map_err(admission)?;
+    if options.remote && !options.board_profile.uarts().contains(&"uart5") {
+        return Err(admission("remote requires UART5 on the selected board"));
+    }
     let mut seen = BTreeSet::new();
     if options
         .uarts
         .iter()
-        .any(|port| !UARTS.contains(&port.as_str()) || !seen.insert(port))
+        .any(|port| !UARTS.contains(&port.as_str())
+            || !options.board_profile.uarts().contains(&port.as_str())
+            || !seen.insert(port))
     {
-        return Err(admission("UART endpoints require distinct uart1/2/3/7/10"));
+        return Err(admission("UART endpoints require distinct supported board ports"));
     }
     for path in [&options.qemu, &options.backend_root, &options.qmp_path]
         .into_iter()
@@ -111,12 +119,16 @@ pub fn describe(node: &NodeSpec<HostOptions>) -> Result<NodeDescription> {
         }));
     }
     ports.extend(
-        CAN_PORTS
+        CAN_PORTS[..options.board_profile.cans().len()]
             .iter()
             .map(|name| port(*name, "can", Direction::InOut, false, false)),
     );
-    ports.push(port("key", "digital", Direction::In, true, true));
-    ports.push(port("imu", "imu", Direction::In, true, false));
+    if options.board_profile != BoardProfile::Minimal {
+        ports.push(port("key", "digital", Direction::In, true, true));
+        if options.imu_input == ImuInput::Off {
+            ports.push(port("imu", "imu", Direction::In, true, false));
+        }
+    }
     ports.push(port("snapshot", "snapshot", Direction::Out, true, false));
     for bank in 'A'..='H' {
         for index in 0..16 {
@@ -147,8 +159,11 @@ pub fn describe(node: &NodeSpec<HostOptions>) -> Result<NodeDescription> {
     ))
 }
 pub fn input_identity(port: &str) -> &str {
+    pin_identity(BoardProfile::DmMc02, port)
+}
+fn pin_identity(board: BoardProfile, port: &str) -> &str {
     if port == "key" {
-        "gpio.A15"
+        if board == BoardProfile::Eval { "gpio.A13" } else { "gpio.A15" }
     } else {
         port.strip_suffix(".out").unwrap_or(port)
     }
@@ -164,7 +179,7 @@ pub fn validate_input(
         return Err(admission("QEMU input requires a typed machine input"));
     };
     match (port, input) {
-        ("key", MachineInput::Bool(_)) => (),
+        ("key", MachineInput::Bool(_)) if options.board_profile != BoardProfile::Minimal => (),
         (port, MachineInput::Level(_)) if port.starts_with("gpio.") && !port.ends_with(".out") => {
             gpio_pin(&port[5..])?;
         }
@@ -174,13 +189,15 @@ pub fn validate_input(
         (port, MachineInput::AdcRaw(_) | MachineInput::AdcVoltage(_)) if options.adc => {
             cosim::adc_section(cosim::adc_channel(port)?, input)?;
         }
-        _ => return Err(admission(
-            "QEMU input requires key boolean, GPIO level or opened UART/remote bytes up to 4096",
-        )),
+        _ => {
+            return Err(admission(
+                "QEMU input requires key boolean, GPIO level or opened UART/remote bytes up to 4096",
+            ));
+        }
     }
     if connected
         .iter()
-        .any(|peer| input_identity(peer) == input_identity(port))
+        .any(|peer| pin_identity(options.board_profile, peer) == pin_identity(options.board_profile, port))
     {
         return Err(admission("QEMU physical input is owned by a connection"));
     }
@@ -217,9 +234,37 @@ pub fn validate_topology(
                 if !["can", "digital", "uart", "imu"].contains(&descriptor.protocol.as_str()) {
                     return Err(admission("unsupported QEMU connection protocol"));
                 }
-                if descriptor.protocol == "digital" && !pins.insert(input_identity(&endpoint.port))
+                if descriptor.protocol == "digital" && !pins.insert(pin_identity(options.board_profile, &endpoint.port))
                 {
                     return Err(admission("QEMU pin aliases share one physical GPIO pin"));
+                }
+            }
+        }
+        for can_port in &CAN_PORTS[..options.board_profile.cans().len()] {
+            let peers = topology
+                .links
+                .iter()
+                .filter_map(|link| {
+                    let endpoint = [&link.source, &link.target].into_iter().find(|endpoint| {
+                        endpoint.node == node.name && endpoint.port == *can_port
+                    })?;
+                    let other = if endpoint == &link.source {
+                        &link.target
+                    } else {
+                        &link.source
+                    };
+                    topology
+                        .nodes
+                        .iter()
+                        .find(|candidate| candidate.name == other.node)
+                })
+                .filter(|peer| !matches!(peer.options, HostOptions::Qemu(_)))
+                .collect::<Vec<_>>();
+            if let Some(bus) = peers.first() {
+                if peers.iter().any(|peer| peer.name != bus.name) {
+                    return Err(admission(
+                        "one FDCAN port cannot attach to multiple CAN networks",
+                    ));
                 }
             }
         }
@@ -241,12 +286,16 @@ pub(crate) struct Shared {
 }
 pub struct DmMc02Adapter {
     context: HostContext,
+    node_name: String,
     firmware: PathBuf,
     uarts: Vec<String>,
     remote: bool,
     adc: bool,
     imu_connected: bool,
     cans: Vec<String>,
+    board_profile: crate::board_launch::BoardProfile,
+    imu_input: crate::board_launch::ImuInput,
+    imu_up: [f64; 3],
     outputs: Vec<String>,
     state: Rc<RefCell<Shared>>,
     can_connections: BTreeMap<String, CanConnection>,
@@ -287,6 +336,7 @@ impl DmMc02Adapter {
             goals: BTreeMap::new(),
             cosim: None,
         }));
+        let mut imu_connected = false;
         let mut can_connections = BTreeMap::new();
         let mut uart_connections = BTreeMap::new();
         let mut outputs = vec![];
@@ -300,6 +350,7 @@ impl DmMc02Adapter {
             let context = context.clone();
             match port.protocol.as_str() {
                 "imu" => {
+                    imu_connected = true;
                     build.attach::<_, ()>(
                         &name,
                         ImuAttachment::Sink(Rc::new(move |sample| {
@@ -490,12 +541,16 @@ impl DmMc02Adapter {
         }
         Ok(Self {
             context,
+            node_name: node.name.clone(),
             firmware,
             uarts: options.uarts.clone(),
             remote: options.remote,
             adc: options.adc,
-            imu_connected: !build.peers("imu")?.is_empty(),
+            imu_connected,
             cans: can_connections.keys().cloned().collect(),
+            board_profile: options.board_profile,
+            imu_input: options.imu_input,
+            imu_up: options.imu_up,
             outputs,
             state,
             can_connections,
@@ -635,7 +690,27 @@ impl ProfileAdapter for DmMc02Adapter {
             .collect()
     }
     fn machine_arguments(&self) -> Vec<OsString> {
-        crate::boards::launch::machine_arguments(&self.firmware)
+        let mut args = crate::board_launch::machine_arguments_with(
+            &self.firmware,
+            "dm-mc02".into(),
+            Some(self.board_profile),
+            std::array::from_fn(|i| self.can_connections.contains_key(CAN_PORTS[i])),
+            self.imu_input,
+            self.imu_up,
+        );
+        let mut machine = args[1].to_string_lossy().into_owned();
+        for index in 0..self.board_profile.cans().len() {
+            let id = format!("dmcan_{}_{}", self.node_name, index + 1);
+            args.extend(["-object".into(), format!("can-bus,id={id}").into()]);
+            let slot = if index == 0 {
+                "canbus"
+            } else {
+                ["", "canbus2", "canbus3"][index]
+            };
+            machine.push_str(&format!(",{slot}={id}"));
+        }
+        args[1] = machine.into();
+        args
     }
     fn serial_slots(&self) -> &'static [&'static str] {
         crate::boards::launch::SERIAL_SLOTS

@@ -1,0 +1,6 @@
+{
+  "schema": "dm-mc02-lab/legacy-snapshot/v1",
+  "source_repository": "qemu-dm-mc02",
+  "source_revision": "97bf0c7f44c6fdfe6a0810ab724e8455de63e7c4",
+  "maintenance": "Legacy embedded snapshot. Develop the UI in dm-mc02-lab/src; update this snapshot explicitly with that repository's tools/sync-legacy-assets.ps1."
+}

@@ -45,10 +45,10 @@ void Reset_Handler(void)
     rx[0] = 0xa5u;
 
     /* Leave one received byte pending while DMA is being configured. */
-    USART1_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART1_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     USART1_CR3 = 0;
     *(volatile uint32_t *)0x40011028u = 'P';
-    USART1_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART1_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     while ((*(volatile uint32_t *)0x4001101cu & (1u << 5)) == 0) {
     }
 

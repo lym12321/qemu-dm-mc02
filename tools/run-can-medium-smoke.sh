@@ -62,3 +62,33 @@ else:
 command("quit")
 sock.close()
 PY
+
+# With separate physical buses, the same first transmission has no peer.
+python3 "$script_dir/dm_mc02_test_harness.py" --timeout 20 \
+    --socket qmp --python-arg "{qmp}" -- \
+    "$qemu_bin" -object can-bus,id=bus2 -object can-bus,id=bus3 \
+    -machine dm-mc02,canbus2=bus2,canbus3=bus3 -kernel "$guest_elf" \
+    -nodefaults -display none -monitor none -serial none \
+    -qmp "unix:{qmp},server=on,wait=off" <<'PY'
+from dm_mc02_qmp import QmpSession
+import re
+import sys
+import time
+
+sock = QmpSession(sys.argv[1], timeout=2.0)
+
+def read_reg(addr):
+    reply = sock.command("human-monitor-command", {"command-line": f"xp /1wx {addr:#x}"})
+    return int(re.search(r"0x[0-9a-fA-F]{8}", reply)[0], 16)
+
+deadline = time.monotonic() + 2
+while not (read_reg(0x4000a040) & 0xff):
+    if time.monotonic() >= deadline:
+        raise RuntimeError("FDCAN1 did not report the missing ACK")
+    time.sleep(0.01)
+if (read_reg(0x4000a044) & 7) != 3 or read_reg(0x4000a4a4) & 0x7f:
+    raise RuntimeError("Isolated FDCAN buses exchanged a frame or ACK")
+sock.command("quit")
+sock.close()
+print("RESULT: isolated FDCAN buses smoke passed")
+PY

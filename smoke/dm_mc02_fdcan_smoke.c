@@ -14,7 +14,11 @@
 #define FDCAN1_TXESC (*(volatile uint32_t *)0x4000a0c8u)
 #define FDCAN1_RXESC (*(volatile uint32_t *)0x4000a0bcu)
 #define FDCAN1_TXBAR (*(volatile uint32_t *)0x4000a0d0u)
+#define FDCAN1_TXBCR (*(volatile uint32_t *)0x4000a0d4u)
+#define FDCAN1_TXBRP (*(volatile uint32_t *)0x4000a0ccu)
+#define FDCAN1_NBTP  (*(volatile uint32_t *)0x4000a01cu)
 #define FDCAN1_TXBTO (*(volatile uint32_t *)0x4000a0d8u)
+#define FDCAN1_TXBCF (*(volatile uint32_t *)0x4000a0dcu)
 #define FDCAN1_HPMS  (*(volatile uint32_t *)0x4000a094u)
 #define RCC_AHB4ENR (*(volatile uint32_t *)0x580244e0u)
 #define GPIOA_MODER (*(volatile uint32_t *)0x58020000u)
@@ -75,7 +79,8 @@ void Reset_Handler(void)
     GPIOC_ODR |= 1u << 15;
 
     RESULT[0] = RESULT_TX;
-    FDCAN1_CCCR = 1;             /* INIT; the model supplies CCE */
+    FDCAN1_CCCR = 3;             /* INIT | CCE */
+    FDCAN1_NBTP = 1u;
     FDCAN1_TXBC = 3u << 24;      /* TFQS: three TX FIFO elements at word 0 */
     FDCAN1_TXESC = 0;             /* eight data bytes per element */
     FDCAN1_CCCR = 0;              /* enter normal operation before TX */
@@ -84,7 +89,30 @@ void Reset_Handler(void)
     tx[2] = 0x44332211u;
     tx[3] = 0x88776655u;
     FDCAN1_TXBAR = 1;
-    while ((FDCAN1_TXBTO & 1u) == 0) {
+    for (unsigned timeout = 0; timeout < 100000u &&
+         !(FDCAN1_TXBRP & 1u); ++timeout) {
+    }
+    if (!(FDCAN1_TXBRP & 1u)) {
+        RESULT[14] = 0x4641494cu; /* FAIL */
+        goto tx_done;
+    }
+    FDCAN1_TXBCR = 1u;
+    if ((FDCAN1_TXBRP & 1u) || !(FDCAN1_TXBCF & 1u)) {
+        RESULT[14] = 0x4641494cu;
+        goto tx_done;
+    }
+    FDCAN1_TXBAR = 1u;
+    for (unsigned timeout = 0; timeout < 100000u &&
+         !(FDCAN1_TXBTO & 1u); ++timeout) {
+    }
+    if (!(FDCAN1_TXBTO & 1u)) {
+        RESULT[14] = 0x4641494cu;
+        goto tx_done;
+    }
+    RESULT[14] = 0x4f4b4159u; /* OKAY */
+tx_done:
+    if (RESULT[14] != 0x4f4b4159u) {
+        RESULT[14] = 0x4641494cu;
     }
 
     FDCAN1_CCCR = 1;              /* re-enter INIT to configure RX */

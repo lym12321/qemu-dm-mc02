@@ -2,18 +2,25 @@
 //! advance once per interval, validate all target samples, then feedback.
 
 use super::{
-    binding::{validate_sample, JointDriveBinding},
+    binding::{validate_sample, JointDriveBinding, JointDrivePlan},
     participant::{close_rejected, Progress},
     JointPhysics, JointState,
 };
 use sim_core::{Error, Result, Session, StepContext, StepResult, StepStatus};
 use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
+struct PreparedStep {
+    context: StepContext,
+    plans: Vec<Rc<JointDrivePlan>>,
+    boundaries: Vec<u64>,
+}
+
 pub struct JointExecution<P: JointPhysics> {
     physics: P,
     bindings: Vec<JointDriveBinding>,
     maxima: Vec<f64>,
     progress: Progress,
+    prepared: Option<PreparedStep>,
 }
 impl<P: JointPhysics> JointExecution<P> {
     /// Transfers exclusive native execution, closing rejected construction.
@@ -28,6 +35,7 @@ impl<P: JointPhysics> JointExecution<P> {
             bindings,
             maxima,
             progress: Progress::default(),
+            prepared: None,
         };
         if let Err(error) = execution.samples() {
             return Err(close_rejected(&mut execution.physics, error));
@@ -91,6 +99,7 @@ impl<P: JointPhysics> JointExecution<P> {
     }
     pub fn reset(&mut self, session: Session) -> Result<()> {
         self.progress.resetting(session)?;
+        self.prepared = None;
         self.physics.reset()?;
         let samples = self.samples()?;
         for (binding, state) in self.bindings.iter().zip(samples) {
@@ -99,7 +108,7 @@ impl<P: JointPhysics> JointExecution<P> {
         self.progress.reset(session);
         Ok(())
     }
-    pub fn step(&mut self, context: StepContext) -> Result<StepResult<usize>> {
+    pub(crate) fn preflight_step(&mut self, context: StepContext) -> Result<()> {
         self.progress.stepping(context)?;
         let samples = self.samples()?;
         let plans = self
@@ -129,6 +138,26 @@ impl<P: JointPhysics> JointExecution<P> {
                 .validate_joint_effort(&binding.joint, plan.effort_nm())?;
             self.physics.validate_joint_effort(&binding.joint, 0.0)?;
         }
+        self.prepared = Some(PreparedStep {
+            context,
+            plans,
+            boundaries,
+        });
+        Ok(())
+    }
+    pub fn step(&mut self, context: StepContext) -> Result<StepResult<usize>> {
+        if self.prepared.is_none() {
+            self.preflight_step(context)?;
+        }
+        let prepared = self.prepared.take().expect("preflight succeeded");
+        if prepared.context != context {
+            return Err(Arc::new(Error::State(
+                "joint execution requires its prepared step".into(),
+            )));
+        }
+        let PreparedStep {
+            plans, boundaries, ..
+        } = prepared;
         for interval in boundaries.windows(2) {
             for (binding, plan) in self.bindings.iter().zip(&plans) {
                 self.physics.set_joint_effort(
@@ -155,11 +184,12 @@ impl<P: JointPhysics> JointExecution<P> {
         Ok(StepResult {
             status: StepStatus::Ok,
             reached_time_ns: context.t_sim_ns,
-            diagnostics: Some(intervals.len()),
+            diagnostics: Some(boundaries.len() - 1),
         })
     }
     pub fn close(&mut self) -> Result<()> {
         if self.progress.close() {
+            self.prepared = None;
             self.physics.close()?;
         }
         Ok(())

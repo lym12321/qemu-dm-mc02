@@ -84,7 +84,6 @@ void Reset_Handler(void)
     GPIOC_MODER = (GPIOC_MODER & ~((3u << 0) | (3u << 6))) |
                   (1u << 0) | (1u << 6);
     RESULT[0] = 0x46494c54u; /* FILT */
-    SPI_CR1 = 0;
 
     configure_gyro(0x82); /* 1000 Hz ODR, 116 Hz bandwidth */
     RESULT[1] = 1;

@@ -16,6 +16,8 @@
 
 #define W25Q_WREN        0x06u
 #define W25Q_RDSR1       0x05u
+#define W25Q_RDSR2       0x35u
+#define W25Q_WRSR2       0x31u
 #define W25Q_JEDEC       0x9fu
 #define W25Q_QUAD_PP     0x32u
 #define W25Q_SECTOR_ERASE 0x20u
@@ -47,7 +49,8 @@ static void ospi_read_command(uint32_t command, uint32_t address,
     OSPI_DLR = length - 1u;
     OSPI_CCR = 0;
     OSPI_IR = command;
-    if (command != W25Q_JEDEC && command != W25Q_RDSR1) {
+    if (command != W25Q_JEDEC && command != W25Q_RDSR1 &&
+        command != W25Q_RDSR2) {
         OSPI_AR = address;
     }
     for (uint32_t i = 0; i < length; ++i) {
@@ -68,6 +71,49 @@ static void write_enable(void)
     OSPI_DLR = 0;
     OSPI_CCR = 0;
     OSPI_IR = W25Q_WREN;
+}
+
+static int check_quad_enable(void)
+{
+    uint8_t sr2;
+
+    write_enable();
+    OSPI_IR = 0xff; /* Release continuous read mode. */
+    OSPI_IR = 0x66;
+    OSPI_IR = 0x99;
+    if (read_status() & 2u) {
+        return 0;
+    }
+    for (uint8_t qe = 0; qe <= 2; qe += 2) {
+        write_enable();
+        OSPI_FCR = 0x02;
+        OSPI_IR = W25Q_WRSR2;
+        if (!(OSPI_SR & 4u)) {
+            return 0;
+        }
+        OSPI_DR8 = qe;
+        if (!(OSPI_SR & 2u) || (read_status() & 2u)) {
+            return 0;
+        }
+        ospi_read_command(W25Q_RDSR2, 0, 1, &sr2);
+        if (sr2 != qe || (OSPI_SR & 1u)) {
+            return 0;
+        }
+        if (qe == 0) {
+            uint8_t before, after;
+
+            ospi_read_command(0x03, TEST_ADDRESS, 1, &before);
+            write_enable();
+            OSPI_IR = W25Q_QUAD_PP;
+            OSPI_AR = TEST_ADDRESS;
+            OSPI_DR8 = 0;
+            ospi_read_command(0x03, TEST_ADDRESS, 1, &after);
+            if (after != before) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 static void quad_page_program(uint32_t address, const uint32_t *data)
@@ -124,6 +170,12 @@ void Reset_Handler(void)
     uint8_t status;
     volatile uint32_t *window = (volatile uint32_t *)OSPI2_MEMORY;
 
+    if (!check_quad_enable()) {
+        RESULT[0] = 0xdead0035u;
+        for (;;) {
+            __asm__ volatile ("wfi" ::: "memory");
+        }
+    }
     RESULT[0] = 0x4f535032u; /* "OSP2" */
     OSPI_CR = OSPI_FMODE_MEMORY;
     RESULT[33] = window[TEST_ADDRESS / 4];

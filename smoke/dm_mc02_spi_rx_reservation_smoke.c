@@ -3,6 +3,8 @@
 #define GPIOC_MODER       (*(volatile uint32_t *)0x58020800u)
 #define GPIOC_BSRR        (*(volatile uint32_t *)0x58020818u)
 #define SPI_CR1           (*(volatile uint32_t *)0x40003800u)
+#define SPI_CR2           (*(volatile uint32_t *)0x40003804u)
+#define SPI_CFG1          (*(volatile uint32_t *)0x40003808u)
 #define SPI_SR            (*(volatile uint32_t *)0x40003814u)
 #define SPI_TXDR          (*(volatile uint32_t *)0x40003820u)
 #define SPI_RXDR          (*(volatile uint32_t *)0x40003830u)
@@ -24,6 +26,10 @@
 #define RESULT            ((volatile uint32_t *)0x20000000u)
 #define RX_BUFFER         ((volatile uint8_t *)0x20000100u)
 #define DMA_INVALID_DEST  0x60000000u
+#define SPI_CR1_SPE       (1u << 0)
+#define SPI_CR1_CSTART    (1u << 9)
+#define SPI_CFG1_RXDMAEN  (1u << 14)
+#define SPI_CFG1_TXDMAEN  (1u << 15)
 
 void Reset_Handler(void);
 
@@ -59,7 +65,9 @@ void Reset_Handler(void)
     /* Select the BMI088 gyro on PC3 and leave the accelerometer deselected. */
     GPIOC_BSRR = (1u << 0) | (1u << 3);
     GPIOC_BSRR = (1u << 19);
-    SPI_CR1 = 1;
+    SPI_CR2 = 2;
+    SPI_CFG1 = SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN;
+    SPI_CR1 = SPI_CR1_SPE | SPI_CR1_CSTART;
 
     DMAMUX1_C3CR = 39; /* SPI2_RX */
     DMA1_S3NDTR = 1;
@@ -73,6 +81,7 @@ void Reset_Handler(void)
     spi_write_byte(0x80u);
     (void)spi_read_byte();
     spi_write_byte(0x00u);
+    SPI_CFG1 = SPI_CFG1_TXDMAEN; /* Retain CSTART while holding RXDR. */
     while (timeout-- && !(DMA1_LISR & DMA_FLAG_TEIF_S3)) {
     }
 
@@ -82,14 +91,15 @@ void Reset_Handler(void)
     RESULT[4] = DMA1_LISR;
     RESULT[5] = timeout != 0;
 
-    /* Clear only the old stream status and enable the same stream at valid
-     * RAM.  The SPI RX stream-enabled hook must submit the still-pending
-     * RXDR byte without requiring another SPI clock. */
+    /* Clear only the old stream status, then consume the pending RX byte on
+     * the next frame after re-enabling RX DMA. */
     DMA1_LIFCR = DMA_FLAG_ALL_S3;
     DMA1_S3M0AR = (uint32_t)(uintptr_t)RX_BUFFER;
     DMA1_S3NDTR = 1;
     DMA1_S3CR = DMA_CR_EN | DMA_CR_MINC;
+    SPI_CFG1 = SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN;
     timeout = 1000000;
+    spi_write_byte(0x00u);
     while (timeout-- && DMA1_S3NDTR) {
     }
 

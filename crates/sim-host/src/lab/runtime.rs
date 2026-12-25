@@ -8,7 +8,7 @@ use crate::{
     can::CanFrame,
     launch,
     native_process::{NativeProcess, ProcessOptions},
-    qmp::{QmpSession, commands},
+    qmp::{QmpSession, QueryVirtualExecution, commands},
     transports::{fixed84::CanStream, stream::StreamTransport},
 };
 use futures::FutureExt;
@@ -74,6 +74,9 @@ pub struct LabOptions {
     pub cans: Vec<String>,
     pub adc: bool,
     pub imu: ImuMode,
+    pub board_profile: crate::board_launch::BoardProfile,
+    pub bmi_spi: u8,
+    pub imu_up: [f64; 3],
     pub usbip: Option<std::net::SocketAddr>,
     pub startup_timeout: Duration,
     pub timeout: Duration,
@@ -90,6 +93,9 @@ impl LabOptions {
             cans: vec![],
             adc: false,
             imu: ImuMode::Off,
+            board_profile: crate::board_launch::BoardProfile::DmMc02,
+            bmi_spi: 2,
+            imu_up: [0.0, 0.0, 1.0],
             usbip: None,
             startup_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(30),
@@ -107,9 +113,10 @@ impl LabOptions {
                 "Lab requires positive startup timeout <= total host timeout",
             ));
         }
+        self.board_profile.validate_imu(self.bmi_spi, self.imu, self.imu_up).map_err(admission)?;
         for (ports, allowed) in [
-            (&self.uarts, boards::launch::UARTS),
-            (&self.cans, boards::launch::CANS),
+            (&self.uarts, self.board_profile.uarts()),
+            (&self.cans, self.board_profile.cans()),
         ] {
             let mut seen = BTreeSet::new();
             if ports
@@ -129,14 +136,7 @@ impl LabOptions {
         Ok((firmware, qemu))
     }
 }
-/// A stationary board fixture; it does not provide calibrated physical motion.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ImuMode {
-    #[default]
-    Off,
-    Stationary,
-}
+pub use crate::board_launch::ImuInput as ImuMode;
 #[derive(Clone, Debug)]
 pub enum LabInput {
     Uart { endpoint: String, data: Vec<u8> },
@@ -204,6 +204,7 @@ pub struct ConnectedLab<'a> {
     startup: bool,
     cancellation: Option<Arc<AtomicBool>>,
     adc: bool,
+    board_profile: boards::launch::BoardProfile,
     imu: ImuMode,
     gdb_enabled: bool,
     auto_user_release_ns: Option<u64>,
@@ -329,6 +330,9 @@ impl ConnectedLab<'_> {
                 self.pause()
             }
             StartupMode::User => {
+                if self.board_profile == boards::launch::BoardProfile::Minimal {
+                    return Err(admission("STM32H723-MINIMAL has no USER key"));
+                }
                 let hold_ns = u64::try_from(hold.as_nanos())
                     .ok()
                     .filter(|value| *value != 0)
@@ -353,7 +357,10 @@ impl ConnectedLab<'_> {
     }
     /// Snapshot after each channel read supplies its separate native upper bound.
     pub fn pump(&mut self) -> Result<(Value, Vec<ChannelEvent>)> {
-        let before = self.snapshot()?["timestamp_ns"].as_u64().unwrap();
+        // The pre-read bound needs only native time; keep the full board
+        // observation after servicing channels instead of constructing it twice.
+        let before = u64::try_from(self.command(QueryVirtualExecution {})?.current_ns)
+            .map_err(|_| state("QEMU virtual time cannot be negative"))?;
         self.release_startup_user(before)?;
         let events = self
             .channels
@@ -377,22 +384,11 @@ impl ConnectedLab<'_> {
                 .reset_input(stamp)
                 .map_err(|error| error as Failure)?;
         }
-        if self.imu == ImuMode::Stationary
-            && self.command(commands::query_status {})?.running
-            && self
-                .channels
-                .input_available_at(stamp)
-                .map_err(|error| error as Failure)?
-        {
-            self.channels
-                .send_imu(
-                    &crate::signals::ImuSample {
-                        gyro_rad_s: [0.0; 3],
-                        accel_m_s2: [0.0, 0.0, 9.80665],
-                    },
-                    stamp,
-                )
-                .map_err(|error| error as Failure)?;
+        if self.imu == ImuMode::Stationary && self.command(commands::query_status {})?.running
+            && self.channels.input_available_at(after["timestamp_ns"].as_u64().unwrap()).map_err(|error| error as Failure)? {
+            self.channels.send_imu(&crate::signals::ImuSample {
+                gyro_rad_s: [0.0; 3], accel_m_s2: [0.0, 0.0, 9.80665],
+            }, after["timestamp_ns"].as_u64().unwrap()).map_err(|error| error as Failure)?;
         }
         Ok((after, events))
     }
@@ -468,6 +464,9 @@ impl ConnectedLab<'_> {
                 .send_can(&endpoint, frame.with_timestamp(stamp))
                 .map_err(|error| error as Failure)?,
             LabInput::Key(pressed) => {
+                if self.board_profile == boards::launch::BoardProfile::Minimal {
+                    return Err(admission("STM32H723-MINIMAL has no USER key"));
+                }
                 self.set_property("user-key", json!(pressed))?;
                 self.auto_user_release_ns = None;
             }
@@ -546,12 +545,19 @@ pub(super) fn with_firmware_image<T>(
         .iter()
         .chain(&options.cans)
         .cloned()
-        .chain((options.adc || options.imu != ImuMode::Off).then_some("cosim".into()))
+        .chain((options.adc || options.imu == ImuMode::Stationary).then_some("cosim".into()))
         .chain(options.usbip.map(|_| "usb".into()))
         .collect();
     let argv = launch::native_qemu_command(
         &qemu,
-        boards::launch::machine_arguments(&firmware),
+        boards::launch::machine_arguments_with(
+            &firmware,
+            "dm-mc02".into(),
+            Some(options.board_profile),
+            std::array::from_fn(|i| options.cans.iter().any(|port| port == boards::launch::CANS[i])),
+            options.imu,
+            options.imu_up,
+        ),
         boards::launch::SERIAL_SLOTS,
         &streams,
         options.qmp_path.as_deref(),
@@ -683,6 +689,7 @@ pub(super) fn with_firmware_image<T>(
             startup: true,
             cancellation: options.cancellation.clone(),
             adc: options.adc,
+            board_profile: options.board_profile,
             imu: options.imu,
             gdb_enabled: options.gdb_port.is_some(),
             auto_user_release_ns: None,

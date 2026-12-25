@@ -108,7 +108,7 @@ Cargo 的产品选择如下：
 | `ros2` | 原生 ROS 2 CXX transport |
 | `linux-runtime` | `host-runtime` 加全部上述原生物理/ROS 功能 |
 
-Windows 原生 Lab 使用 MSVC Rust 工具链。源码含符号链接，Git for Windows 检出前需启用
+Windows 后端可使用本机已验证的 Rust GNU/MinGW 工具链，也保留 MSVC 构建入口。源码含符号链接，Git for Windows 检出前需启用
 Windows 开发者模式并使用 `git clone -c core.symlinks=true`；已有目录先检查
 `third_party/qapi-rs/qmp/schema/qapi/common.json` 是否为有效链接。
 QEMU 的 MSYS2 MINGW64 依赖与 configure 命令见
@@ -716,6 +716,12 @@ GDB 断点和恒低错误版本的拒绝检查。它验证教学固件与数字�
 <a id="virtual-lab"></a>
 
 ## 交互与 Web Lab
+
+桌面 Lab 的界面、浏览器验收与 Tauri 打包已移到独立的 `dm-mc02-lab` 仓库。
+本仓库提供仿真后端；桌面端通过
+`sim lab serve --port 0 --assets-dir <Lab仓库的src目录>` 接入。
+readiness、版本与退出清理见 [桌面后端协议](LAB_PROTOCOL.md)。
+原 `sim lab web` 保留内嵌界面快照，新的界面改动在 Lab 仓库维护。
 
 有限自动实验使用同一 Simulation：
 
@@ -1404,6 +1410,16 @@ ADC1 支持 raw16 或 0–3.3 V；先读取连接开场帧，再显式 `reset(ti
 
 ### 原生 CAN 的完成与收发观察
 
+测试多路电机或断开接收端时，给每个物理接口分配独立的 CAN 总线。下面的命令让 FDCAN1 使用内部总线，FDCAN2、FDCAN3 各接一条独立总线。
+
+```bash
+./build/qemu/qemu-system-arm -object can-bus,id=bus2 -object can-bus,id=bus3 \
+  -machine dm-mc02,canbus2=bus2,canbus3=bus3 \
+  -display none -monitor stdio -serial none -kernel "$DM_MC02_ELF"
+```
+
+`canbus` 指定第一条总线。省略 `canbus2` 或 `canbus3` 时，对应控制器也接到第一条总线，方便板内互发。共线时其他已启动的控制器可以应答，即使它的过滤器丢弃了该帧。各路 host socket 仍沿用原来的 serial 槽位。当前模型按帧立即结算 ACK 和错误计数，自动重发、仲裁耗时和断线后队列排空时间需要实板测量。
+
 FDCAN 当前发送侧支持 FIFO 模式（`NDTB=0`、`TFQM=0`），容量最多 32 帧；专用 TX
 buffer、混合 buffer/FIFO 和按优先级排序的 TX queue 尚未支持。地址与容量解码修正后，
 旧 FDCAN v1/v2 组件快照及共享 Message RAM link v1 快照会被拒绝；这不影响普通 ELF
@@ -1508,7 +1524,23 @@ bash tools/run-worker.sh --help
 
 ### trobot 静止启动
 
-当前未经修改的 `trobot` Release 会先完成 INS 初始化，再进入 `example_task`。它需要静止 IMU 样本；未接外部输入时，当前 BMI088 复位寄存器 fallback 不是静止 1 g，不能据此期待 INS 就绪。现有 NullEngine 提供零角速度和 `(0, 0, 1)` g 加速度，可用于启动 fixture；这不是经过校准的真实 plant。
+验证冷启动时，可以直接运行原始 ELF。下面的命令启用静止输入并将三路 CAN 分开，等待 GDB 在端口 1234 连接。
+
+```bash
+export DM_MC02_ELF=/absolute/path/to/trobot.elf
+./build/qemu/qemu-system-arm -object can-bus,id=bus2 -object can-bus,id=bus3 \
+  -machine dm-mc02,imu-stationary=on,canbus2=bus2,canbus3=bus3 \
+  -icount shift=1,align=off,sleep=off -display none -monitor stdio \
+  -serial none -S -s -kernel "$DM_MC02_ELF"
+```
+
+用 `arm-none-eabi-gdb "$DM_MC02_ELF"` 连接，执行下方 GDB 命令。没有 Flash 校准记录时，固件需要连续静止至少 5 秒才能完成校准。建议保留 `-icount`，墙钟模式下主机调度延迟可能让多个采样周期合并，导致校准重新计时。DWT CYCCNT 按虚拟时间和 CPU 时钟计数，适合验证延时和超时。指令耗时和中断延迟以实板为准。
+
+`imu-stationary=on` 由板载 BMI088 自主采样。串口槽 0 仍可通过 co-sim 注入 ADC，外部 IMU 样本不参与采样。固件给相应传感器上电并配置数据就绪输出后，模型按各自的 ODR 输入零角速度和 `(0, 0, 1)` g。DM-MC02 上 INT1 接 PE10，INT3 接 PE12，经过 SYSCFG、EXTI 和 NVIC 触发固件中断。SPI2 支持 DMA 完成后再开启 EOT 中断。
+
+复现固定倾角时，在 `-machine` 参数中加入 `imu-up=-0.1314:2.8156:9.3169`。将静止时传感器坐标系下的三轴加速度均值按 X、Y、Z 顺序填入。模型把该向量归一化为 1 g，再施加配置的零偏和噪声。绕重力轴的航向无法从这组数据确定。
+
+需要动态输入时，省略 `imu-stationary`，让 co-sim 提供带时间戳的样本。模型在每个采样截止点取当时或之后首个可用样本，跨过多个周期时只交付一次。1 kHz 输入可以保持 800 Hz 加速度计的平均采样率，4 kHz 输入可同时对齐 800 Hz 和 1 kHz 两组采样点。下例用 NullEngine 提供静止输入。
 
 在三个终端中均进入仓库根目录，并使用构建 QEMU 时的相同系统或可选 Nix 环境。终端一启动 QEMU，输出的临时目录供终端二使用：
 
@@ -2068,6 +2100,7 @@ if ($LASTEXITCODE -ne 0) { throw "诊断失败，请检查 qemu-host.json 和终
 `--minimal-io` 仅连接 UART1 与同一 IMU/ADC 通道，适合比较闲置端口成本；删去活跃端口会
 改变固件行为，须同时比较启动和流量。`--sync-profile` 启用 QEMU 原生锁统计，
 `--irq-trace` 记录末两秒 SysTick 到期和 IRQ 进入；三者均要求 `--host-profile`。
+加 `--irq-trace-output .\build\irq-new.log` 可在原生进程停止后保存原始 trace；输出路径必须不存在。
 锁统计和 IRQ trace 会增加开销，应分别运行并保留无 trace 的基线。
 
 CPU 累积秒数的差值除以主机时间差，得到占用的逻辑 CPU 数；进程总量包含 vCPU，不能相加。
@@ -2081,8 +2114,66 @@ CPU 累积秒数的差值除以主机时间差，得到占用的逻辑 CPU 数�
 过期帧处理，候选另修复 HUP-only watch 的空 Winsock `select`。
 旧版末轮有一个约 319 ms 的采样区间只推进 233 ticks；其余日志阶段约 0.992385 倍，
 与候选约 0.992315 倍接近。异常必须保留在总结果中；目前不能证明该 socket 修复稳定提速，
-也不能把该区间直接解释为一次连续线程停顿。约 1.132 GB RSS 的归属仍未定位，
-当时 JIT 仅使用约 7.95 MB、无 flush/invalidation。下一步需要 Windows 调度与调用栈证据。
+也不能把该区间直接解释为一次连续线程停顿。当时 JIT 仅使用约 7.95 MB、无 flush/invalidation。
+
+同日本机复测通过 Windows 内存映射和逐页工作集查询，将约 1.132 GB RSS 的主体定位到
+通用默认的 1 GiB TCG JIT 区；约 6 秒后，该区几乎全部驻留，实际生成代码仍约 7.85 MB。
+触发整区驻留的具体执行者尚未确定。Windows 的 DM-MC02 现将默认 `tb-size` 限为
+64 MiB；其他机器及非 Windows 主机沿用原默认。可在直接启动 QEMU 时显式覆盖：
+
+```powershell
+.\build\qemu\qemu-system-arm.exe -machine dm-mc02 -accel tcg,tb-size=128 `
+  -kernel .\tick.elf -nodefaults -display none -monitor stdio -serial none
+```
+
+`tb-size` 单位为 MiB；显式 `tb-size=0` 恢复 QEMU 自选容量。检查默认值和覆盖语义：
+
+```powershell
+.\.venv\Scripts\python.exe .\smoke\windows_tcg_cache.py `
+  --qemu .\build\qemu\qemu-system-arm.exe --report .\build\tcg-cache-check.json
+```
+
+Lab 每轮读取通道前改用现有 `x-query-virtual-execution` 获取时间，读取后继续获取完整
+板卡快照，减少一次完整 GPIO/LED 状态构造与传输；轮询等待和输入处理频率保持原设置。
+
+本机 Windows 11、Core Ultra 5 125H、GNU release 构建，使用原 `tick.elf`、全部端口、
+静止 IMU、无 trace，每轮 12 秒，按下表顺序交替测量。两种 host 使用同一修复后的 QEMU：
+
+| Host | tick 系数 | 峰值 RSS（MiB） | QEMU CPU（逻辑核） |
+| --- | ---: | ---: | ---: |
+| 候选，第 1 轮 | 0.984406 | 120.125 | 1.439 |
+| 原 host，第 1 轮 | 0.975398 | 119.188 | 1.434 |
+| 候选，第 2 轮 | 0.972353 | 119.711 | 1.435 |
+| 原 host，第 2 轮 | 0.960573 | 119.168 | 1.475 |
+| 候选，第 3 轮 | 0.982570 | 119.320 | 1.443 |
+
+QEMU 虚拟时钟均约 1 倍；候选三轮均未发生 TB flush/invalidation。内存占用已明显降低，
+tick 仍有波动，尚未达到接近 1 倍的目标；当前本地诊断以 0.999 为最低 tick 系数。
+本次未运行正式 Release RTF gate。
+
+额外 IRQ trace 的约 2 秒窗口记录到 2042 次 SysTick 到期、1995 次 IRQ 进入，最多连续
+18 次到期后才进入中断。进一步加入时间戳后，长串补发出现在同步 trace 刚启用附近；
+log 后端每条事件都同步写入并刷新，因此不能把该长串直接认定为正常运行时的连续卡顿。
+trace 有额外开销，其结果单独保留，不替代无 trace 复测。
+
+分段探针观察到请求等待约 1–23 微秒、实际等待约 0.99–2.04 毫秒，以及一次约 2.62 毫秒
+的主循环重取 BQL。SysTick 逾期回调会在同一批次持锁补发；NVIC 只有一个 pending 位，
+vCPU 来不及逐次确认时，多个到期事件合并。这解释了虚拟时钟约 1 倍而固件 tick 落后的机制。
+
+原 `tick.elf` 还配置了 1.5 MHz ADC 时钟、每 rank 41 cycles、双 rank 连续转换，DMA 半满
+和全满中断均开启，理论 DMA 中断率约 36,585/s。提高宿主定时精度会同时提高这部分负载。
+100 微秒以内短轮询的实验出现原生 RESET，已撤回。单线程、提高进程优先级及绑定性能核
+均未达到 tick 目标。指令计时能保持 tick/虚拟时间，但本机 `shift=3,align=on,sleep=on`
+只得到约 0.23 倍实际速度，`shift=auto` 出现 RESET，未替换 Lab 的自由运行模式。
+
+本机尝试启动系统 WPR 返回 `0xc5585011`（系统性能分析策略拒绝），没有生成录制会话。
+采集需要系统性能分析策略权限。
+
+DMA 寄存器读取与清标志现减少无关 stream 扫描；原 MMIO/IRQ 和迁移回归通过。
+12 秒交替测量为候选 0.965064、对照 0.961626、候选 0.966791，均未达 0.999。
+随后主机负载变化时，保留的原版也降至 0.68–0.88；这些样本不能与前一组直接比较。
+Windows QMP 4096 字节缓冲候选通过暂停、队列满、OOB 与断连回归，但原固件未显示 tick
+改善，且一轮发生 RESET；该候选已从源码撤回，默认程序已恢复为 DMA 版本。
 
 可在管理员 PowerShell 中用系统 WPR 采集同一运行；WPA 用于检查报告 PID/TID 对应线程的
 调度、CPU 调用栈和等待。采集本身有开销，需保留前面的普通基线：

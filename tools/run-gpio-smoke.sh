@@ -44,7 +44,7 @@ sock = QmpSession(sys.argv[1], timeout=2.0)
 command = sock.command_raw
 
 response = command("human-monitor-command",
-                   {"command-line": "xp /26wx 0x20000000"})
+                   {"command-line": "xp /30wx 0x20000000"})
 if "error" in response:
     raise RuntimeError("guest memory query failed: %s" % response)
 words = [int(value, 16) for value in re.findall(
@@ -52,7 +52,8 @@ words = [int(value, 16) for value in re.findall(
 expected = [0x47495031,
             1, 0x8001, 2, 2, 0x0d, 0x0d, 8, 8, 16, 16,
             0, 0, 9, 0, 0, 0x12345678, 0x9abcdef0, 1,
-            0x1e, 0x0f, 9, 9, 0x0203, 0x8001, 0x0202]
+            0x1e, 0x0f, 9, 9, 0x0203, 0x8001, 0x0202,
+            0xabffffff, 0xfffffebf, 0xffffffff, 1]
 if words[:len(expected)] != expected:
     raise RuntimeError("GPIO marker/readback mismatch: %r expected %r" %
                        (words[:len(expected)], expected))

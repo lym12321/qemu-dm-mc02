@@ -12,6 +12,7 @@
 #define ADC1_SQR1 REG32(0x40022030u)
 #define ADC1_DR REG32(0x40022040u)
 #define SPI_CR1 REG32(0x40003800u)
+#define SPI_CR2 REG32(0x40003804u)
 #define SPI_SR REG32(0x40003814u)
 #define SPI_TXDR REG32(0x40003820u)
 #define SPI_RXDR REG32(0x40003830u)
@@ -76,10 +77,10 @@ static void report(unsigned index)
 void firmware_main(void)
 {
     board_init();
+    SPI_CR2 = 1;
     GPIOC_BSRR = 9u;
     GPIOC_MODER = (GPIOC_MODER & ~((3u << 0) | (3u << 6))) |
                   (1u << 0) | (1u << 6);
-    SPI_CR1 = 1u;
     bmi_write_byte(1, 0x7c, 0x00);
     bmi_write_byte(1, 0x7d, 0x04);
     bmi_write_byte(8, 0x11, 0x00);

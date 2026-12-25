@@ -1,10 +1,22 @@
 //! Original-peer paused CAN observations. Native counters attest transport
 //! processing, including dropped input, rather than firmware consumption.
-use super::{lower, Shared};
+use super::{Shared, lower};
 use crate::boards::uint;
-use crate::machine::{native_time, state_error, validate_execution, NativeBackend};
+use crate::machine::{NativeBackend, native_time, state_error, validate_execution};
 use serde_json::Value;
 use sim_core::Result;
+
+fn controller_prefix(backend: &NativeBackend) -> &'static str {
+    match backend.board_profile() {
+        crate::board_launch::BoardProfile::DmMc02 => "dm-mc02",
+        crate::board_launch::BoardProfile::Eval => "stm32h723-eval",
+        crate::board_launch::BoardProfile::Minimal => "stm32h723-minimal",
+    }
+}
+
+fn controller(backend: &NativeBackend, port: &str) -> String {
+    format!("{}.{}", controller_prefix(backend), port)
+}
 
 pub(crate) fn execution(backend: &mut NativeBackend, ports: &[String]) -> Result<(Value, Value)> {
     let state = backend.property("can-execution-state")?;
@@ -12,7 +24,7 @@ pub(crate) fn execution(backend: &mut NativeBackend, ports: &[String]) -> Result
         return Err(state_error("unsupported can-execution-state schema"));
     }
     for port in ports {
-        let transport = &state["fdcan-transports"][format!("dm-mc02.{port}")];
+        let transport = &state["fdcan-transports"][controller(backend, port)];
         if transport["connected"] != true
             || transport["path"] != format!("/chardevs/{}", wire(port))
         {
@@ -26,7 +38,7 @@ pub(crate) fn execution(backend: &mut NativeBackend, ports: &[String]) -> Result
 pub(crate) fn wire(port: &str) -> String {
     port.replace("fdcan", "can")
 }
-fn transfer<'a>(state: &'a Value, property: &str, port: &str, target: u64) -> Result<&'a Value> {
+fn transfer<'a>(state: &'a Value, property: &str, controller: &str, target: u64) -> Result<&'a Value> {
     let transfer = &state[property];
     if transfer["schema"] != 1 || native_time(&transfer["timestamp_ns"])? != target {
         return Err(state_error(
@@ -34,7 +46,7 @@ fn transfer<'a>(state: &'a Value, property: &str, port: &str, target: u64) -> Re
         ));
     }
     transfer["controllers"]
-        .get(format!("dm-mc02.{port}"))
+        .get(controller)
         .filter(|value| value.is_object())
         .ok_or_else(|| state_error("missing CAN controller observation"))
 }
@@ -49,7 +61,8 @@ pub(crate) fn observe(
         return Err(state_error("unsupported can-execution-state schema"));
     }
     validate_execution(&state["execution"], &state["status"], target, initial)?;
-    let transport = &state["fdcan-transports"][format!("dm-mc02.{port}")];
+    let id = controller(backend, port);
+    let transport = &state["fdcan-transports"][&id];
     if transport["connected"] != true || transport["path"] != format!("/chardevs/{}", wire(port)) {
         return Err(state_error(
             "CAN transport identity changed or disconnected",

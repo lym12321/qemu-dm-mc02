@@ -3,18 +3,18 @@
 use super::MachineInput;
 use crate::{
     machine::{
-        admission,
+        NativeBackend, admission,
         cosim_session::{
-            CosimSession, Observation, Response, SessionOptions, CAP_ADC, CAP_IMU, CAP_STEP,
+            CAP_ADC, CAP_IMU, CAP_STEP, CosimSession, Observation, Response, SessionOptions,
         },
-        state_error, NativeBackend,
+        state_error,
     },
     runtime::{HostContext, HostEvent},
     signals::ImuSignalSample,
     step_wire as wire,
     transports::stream::StreamTransport,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sim_core::{EventTime, Result, TimeQuality};
 use std::{collections::BTreeMap, os::unix::net::UnixStream};
 

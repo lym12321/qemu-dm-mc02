@@ -40,7 +40,7 @@ qmp = QmpSession(qmp_path, timeout=2.0)
 command = qmp.command
 
 def words():
-    result = command("human-monitor-command", {"command-line": "xp /4wx 0x20000000"})
+    result = command("human-monitor-command", {"command-line": "xp /6wx 0x20000000"})
     return [int(v, 16) for v in re.findall(r"0x([0-9a-fA-F]{8})", result or "")]
 
 command("cont")
@@ -57,7 +57,9 @@ uart.sendall(b"I")
 deadline = time.monotonic() + 2.0
 while time.monotonic() < deadline:
     current = words()
-    if len(current) >= 4 and current[1] == 0x49444C45:
+    if len(current) >= 6 and current[1] == 0x49444C45:
+        if current[4] != ord("I") or current[5] & ((1 << 5) | (1 << 4)):
+            raise RuntimeError(f"Expected RXNE before IDLE and clear on read: {current!r}")
         if not (current[0] & (1 << 4)):
             raise RuntimeError(f"IDLE flag missing: {current!r}")
         if current[2] & (1 << 4):

@@ -46,6 +46,10 @@ static void test_power_and_temperature(void)
     dm_mc02_bmi088_init(&gyro, false);
     CHECK(!dm_mc02_bmi088_is_powered(&accel));
     CHECK(dm_mc02_bmi088_is_powered(&gyro));
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x40, 0, &event) == 0xa8);
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x41, 0, &event) == 1);
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x7c, 0, &event) == 3);
+    CHECK(dm_mc02_bmi088_read_reg(&gyro, 0x10, 0, &event) == 0x80);
     CHECK(!dm_mc02_bmi088_sample(&accel, accel_input, 1, 0, 0));
     (void)dm_mc02_bmi088_read_reg(&accel, 0x12, 0, &event);
     CHECK(event.raw_sample_sequence == 0);
@@ -181,11 +185,112 @@ static void test_retained_sources(void)
     CHECK(notices == before + 2); /* Reset preserves destination wiring. */
 }
 
+typedef struct {
+    bool level[5]; /* Indexed by physical INT pin number. */
+    unsigned edges[5];
+} IrqProbe;
+
+static void record_irq(void *opaque, unsigned pin, bool level)
+{
+    IrqProbe *probe = opaque;
+
+    CHECK(pin >= 1 && pin <= 4);
+    if (probe->level[pin] != level) {
+        probe->level[pin] = level;
+        probe->edges[pin]++;
+    }
+}
+
+static void test_accel_drdy(void)
+{
+    DmMc02Bmi088 accel;
+    DmMc02Bmi088ReadEvent event;
+    IrqProbe irq = { 0 };
+    const float input[3] = { 0, 0, 1 };
+
+    dm_mc02_bmi088_init(&accel, true);
+    dm_mc02_bmi088_set_irq_callback(&accel, record_irq, &irq);
+    dm_mc02_bmi088_write_reg(&accel, 0x40, 0x8b); /* 800 Hz */
+    dm_mc02_bmi088_write_reg(&accel, 0x53, 0x0a); /* INT1 active high */
+    dm_mc02_bmi088_write_reg(&accel, 0x54, 0x08); /* INT2 active low */
+    dm_mc02_bmi088_write_reg(&accel, 0x58, 0x44);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&accel) == 0);
+    dm_mc02_bmi088_write_reg(&accel, 0x7c, 0);
+    dm_mc02_bmi088_write_reg(&accel, 0x7d, 0x04);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&accel) == 1250000);
+    CHECK(!irq.level[1] && irq.level[2]);
+    CHECK(dm_mc02_bmi088_sample(&accel, input, 1, 0, 0));
+    CHECK(irq.level[1] && !irq.level[2]);
+    CHECK(!dm_mc02_bmi088_sample(&accel, input, 2, 1249999, 1249999));
+    CHECK(irq.edges[1] == 1);
+    CHECK(dm_mc02_bmi088_sample(&accel, input, 3, 1250000, 1250000));
+    CHECK(irq.edges[1] == 3); /* Unread sample still produces a new edge. */
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x1d, 1250000, &event) == 0x80);
+    CHECK(!irq.level[1] && irq.level[2]);
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x1d, 1250000, &event) == 0);
+    CHECK(dm_mc02_bmi088_read_reg(&accel, 0x03, 1250000, &event) & 0x80);
+
+    dm_mc02_bmi088_write_reg(&accel, 0x58, 0);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&accel) == 0);
+    CHECK(dm_mc02_bmi088_sample(&accel, input, 4, 2500000, 2500000));
+    CHECK(!irq.level[1] && irq.level[2]);
+    dm_mc02_bmi088_write_reg(&accel, 0x58, 0x04);
+    CHECK(irq.level[1] && irq.level[2]);
+    dm_mc02_bmi088_read_reg(&accel, 0x12, 2500000, &event);
+    CHECK(!irq.level[1] && irq.level[2]);
+    CHECK(!(dm_mc02_bmi088_read_reg(&accel, 0x03, 2500000, &event) & 0x80));
+}
+
+static void test_gyro_drdy(void)
+{
+    DmMc02Bmi088 gyro;
+    DmMc02Bmi088ReadEvent event;
+    IrqProbe irq = { 0 };
+    const float input[3] = { 0 };
+
+    dm_mc02_bmi088_init(&gyro, false);
+    dm_mc02_bmi088_set_irq_callback(&gyro, record_irq, &irq);
+    dm_mc02_bmi088_write_reg(&gyro, 0x10, 2); /* 1000 Hz */
+    dm_mc02_bmi088_write_reg(&gyro, 0x16, 1); /* INT3 high, INT4 low */
+    dm_mc02_bmi088_write_reg(&gyro, 0x18, 0x81);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&gyro) == 0);
+    dm_mc02_bmi088_write_reg(&gyro, 0x15, 0x80);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&gyro) == 1000000);
+    CHECK(!irq.level[3] && irq.level[4]);
+    CHECK(dm_mc02_bmi088_sample(&gyro, input, 1, 0, 100));
+    CHECK(irq.level[3] && !irq.level[4]);
+    dm_mc02_bmi088_expire_drdy(&gyro, 300099);
+    CHECK(irq.level[3] && !irq.level[4]);
+    dm_mc02_bmi088_expire_drdy(&gyro, 300100);
+    CHECK(!irq.level[3] && irq.level[4]);
+    CHECK(!(dm_mc02_bmi088_read_reg(&gyro, 0x0a, 300100, &event) & 0x80));
+
+    CHECK(dm_mc02_bmi088_sample(&gyro, input, 2, 1000000, 1000000));
+    CHECK(irq.level[3] && !irq.level[4]);
+    dm_mc02_bmi088_write_reg(&gyro, 0x15, 0);
+    CHECK(!irq.level[3] && irq.level[4]);
+    dm_mc02_bmi088_write_reg(&gyro, 0x15, 0x80);
+    CHECK(irq.level[3] && !irq.level[4]);
+    dm_mc02_bmi088_write_reg(&gyro, 0x11, 0x80);
+    CHECK(!irq.level[3] && irq.level[4]);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&gyro) == 0);
+    CHECK(gyro.gyro_drdy_clear_time_ns == 0);
+    dm_mc02_bmi088_write_reg(&gyro, 0x11, 0);
+    CHECK(!irq.level[3] && irq.level[4]);
+    CHECK(dm_mc02_bmi088_sample(&gyro, input, 3, 2000000, 2000000));
+    CHECK(irq.level[3] && !irq.level[4]);
+    dm_mc02_bmi088_reset(&gyro);
+    CHECK(!irq.level[3] && !irq.level[4]);
+    CHECK(dm_mc02_bmi088_drdy_period_ns(&gyro) == 0);
+}
+
 int main(void)
 {
     test_power_and_temperature();
     test_fifo_event_and_bounds();
     test_retained_sources();
+    test_accel_drdy();
+    test_gyro_drdy();
     puts("bmi088 chip smoke: PASS");
     return 0;
 }

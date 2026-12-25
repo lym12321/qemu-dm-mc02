@@ -6,7 +6,7 @@ pub use crate::cosim_session;
 use crate::{
     launch,
     native_process::{NativeProcess, ProcessOptions},
-    qmp::{commands, PreparedCommand, QmpSession, QueryVirtualExecution, RunToVirtualTime},
+    qmp::{PreparedCommand, QmpSession, QueryVirtualExecution, RunToVirtualTime, commands},
     runtime::{HostContext, HostEvent, HostInput, HostOptions, HostRegistry},
 };
 use serde_json::Value;
@@ -44,6 +44,10 @@ pub struct QemuOptions {
     pub adc: bool,
     pub gdb_port: Option<u16>,
     pub qmp_path: Option<PathBuf>,
+    pub board_profile: crate::board_launch::BoardProfile,
+    pub bmi_spi: u8,
+    pub imu_input: crate::board_launch::ImuInput,
+    pub imu_up: [f64; 3],
 }
 impl QemuOptions {
     pub fn new(firmware: impl Into<PathBuf>) -> Self {
@@ -56,6 +60,10 @@ impl QemuOptions {
             adc: false,
             gdb_port: None,
             qmp_path: None,
+            board_profile: crate::board_launch::BoardProfile::DmMc02,
+            bmi_spi: 2,
+            imu_input: crate::board_launch::ImuInput::Off,
+            imu_up: [0.0, 0.0, 1.0],
         }
     }
 }
@@ -96,6 +104,10 @@ pub struct NativeBackend {
     closed: bool,
 }
 impl NativeBackend {
+    pub(crate) fn board_profile(&self) -> crate::board_launch::BoardProfile {
+        self.options.board_profile
+    }
+
     pub fn context(&self) -> &HostContext {
         &self.context
     }

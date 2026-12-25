@@ -39,6 +39,7 @@
 #define GPIOC_ODR   REG32(0x58020814u)
 #define GPIOC_BSRR  REG32(0x58020818u)
 #define SPI_CR1     REG32(0x40003800u)
+#define SPI_CR2     REG32(0x40003804u)
 #define SPI_SR      REG32(0x40003814u)
 #define SPI_TXDR    REG32(0x40003820u)
 #define SPI_RXDR    REG32(0x40003830u)
@@ -108,7 +109,6 @@ void Reset_Handler(void)
     GPIOC_MODER = (GPIOC_MODER & ~((3u << 0) | (3u << 6) | (3u << 30))) |
                   (1u << 0) | (1u << 6) | (1u << 30);
     GPIOC_ODR |= 1u << 15; /* Switched transceiver rail. */
-    SPI_CR1 = 1;
     bmi_write_byte(1, 0x7c, 0x00);
     bmi_write_byte(1, 0x7d, 0x04);
     bmi_write_byte(8, 0x11, 0x00);

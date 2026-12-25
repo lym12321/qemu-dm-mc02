@@ -10,6 +10,7 @@
 
 #define GPIOC_BSRR GPIO_BSRR(2)
 #define SPI_CR1    (*(volatile uint32_t *)0x40003800u)
+#define SPI_CR2    (*(volatile uint32_t *)0x40003804u)
 #define SPI_SR     (*(volatile uint32_t *)0x40003814u)
 #define SPI_TXDR   (*(volatile uint32_t *)0x40003820u)
 #define SPI_RXDR   (*(volatile uint32_t *)0x40003830u)
@@ -24,6 +25,9 @@ const uint32_t vector_table[] = {
 
 static uint8_t spi_byte(uint8_t value)
 {
+    SPI_CR2 = 1;
+    SPI_CR1 = 1u;
+    SPI_CR1 = 1u | (1u << 9);
     while ((SPI_SR & (1u << 1)) == 0) {
     }
     SPI_TXDR = value;
@@ -52,7 +56,14 @@ void Reset_Handler(void)
 
     result[0] = 0x47495031u; /* "GIP1" */
 
-    /* Make A pin 0 an output only; PA15 is the board's pulled-up user key. */
+    result[26] = GPIO_MODER(0);
+    result[27] = GPIO_MODER(1);
+    result[28] = GPIO_MODER(4);
+    GPIO_BSRR(4) = 0x10001u;
+    result[29] = GPIO_ODR(4);
+    GPIO_BSRR(4) = 0x10000u;
+    /* Drop SWJ pulls when switching PA13/14 to inputs. PA15 is driven. */
+    *(volatile uint32_t *)(GPIO_BASE(0) + 0x0cu) = 0;
     GPIO_MODER(0) = 1u;
     GPIO_AFR0(0) = 0x12345678u;
     GPIO_AFR1(0) = 0x9abcdef0u;
@@ -78,7 +89,6 @@ void Reset_Handler(void)
 
     /* Restore both active-low CS lines high, then select each BMI088 die. */
     GPIOC_BSRR = (1u << 0) | (1u << 3);
-    SPI_CR1 = 1;
     result[19] = bmi_id(1); /* PC0: accelerometer */
     result[20] = bmi_id(8); /* PC3: gyroscope */
     result[21] = GPIO_ODR(2);

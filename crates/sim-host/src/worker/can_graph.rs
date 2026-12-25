@@ -321,7 +321,7 @@ impl CanGraph {
     pub fn motor_state(&self, id: u8) -> Result<crate::devices::dji::DeviceState> {
         let handle = self
             .simulation
-            .handle::<crate::physics::factory::Motor>(&format!("motor{id}"))?;
+            .handle::<crate::devices::dji::factory::Motor>(&format!("motor{id}"))?;
         self.simulation.component(&handle)?.device_state()
     }
     pub fn new(

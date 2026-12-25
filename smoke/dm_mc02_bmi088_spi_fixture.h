@@ -5,6 +5,9 @@
 
 static uint8_t spi_byte(uint8_t value)
 {
+    SPI_CR2 = 1;
+    SPI_CR1 = 1u;
+    SPI_CR1 = (1u << 9) | 1u;
     while ((SPI_SR & (1u << 1)) == 0) {
     }
     SPI_TXDR = value;

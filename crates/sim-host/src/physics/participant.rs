@@ -90,6 +90,7 @@ impl Progress {
 pub struct PhysicsParticipant<P: NativePhysics> {
     physics: P,
     progress: Progress,
+    prepared: Option<StepContext>,
 }
 impl<P: NativePhysics> PhysicsParticipant<P> {
     pub fn new(mut physics: P) -> Result<Self> {
@@ -99,6 +100,7 @@ impl<P: NativePhysics> PhysicsParticipant<P> {
         Ok(Self {
             physics,
             progress: Progress::default(),
+            prepared: None,
         })
     }
     pub fn physics(&self) -> &P {
@@ -116,6 +118,7 @@ impl<P: NativePhysics> PhysicsParticipant<P> {
     }
     pub fn reset(&mut self, session: Session) -> Result<()> {
         self.progress.resetting(session)?;
+        self.prepared = None;
         self.physics.reset()?;
         if native_time(&self.physics)? != 0.0 {
             return Err(Arc::new(Error::State(
@@ -125,9 +128,21 @@ impl<P: NativePhysics> PhysicsParticipant<P> {
         self.progress.reset(session);
         Ok(())
     }
-    pub fn step(&mut self, context: StepContext) -> Result<StepResult<f64>> {
+    pub(crate) fn preflight_step(&mut self, context: StepContext) -> Result<()> {
         self.progress.stepping(context)?;
         self.physics.validate_step(context.dt_ns)?;
+        self.prepared = Some(context);
+        Ok(())
+    }
+    pub fn step(&mut self, context: StepContext) -> Result<StepResult<f64>> {
+        if self.prepared.is_none() {
+            self.preflight_step(context)?;
+        }
+        if self.prepared.take() != Some(context) {
+            return Err(Arc::new(Error::State(
+                "physics execution requires its prepared step".into(),
+            )));
+        }
         self.physics.step(context.dt_ns)?;
         let time = native_time(&self.physics)?;
         self.progress.commit(context);
@@ -139,6 +154,7 @@ impl<P: NativePhysics> PhysicsParticipant<P> {
     }
     pub fn close(&mut self) -> Result<()> {
         if self.progress.close() {
+            self.prepared = None;
             self.physics.close()?;
         }
         Ok(())

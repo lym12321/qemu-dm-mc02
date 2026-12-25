@@ -29,6 +29,17 @@ static void test_odr(void)
     CHECK(!dm_mc02_bmi088_signal_sample(&signal, in, 1099, out));
     CHECK(dm_mc02_bmi088_signal_sample(&signal, in, 1100, out));
     CHECK(!dm_mc02_bmi088_signal_sample(&signal, in, 1000, out));
+
+    /* A 1 kHz source feeding an 800 Hz accelerometer must keep its phase. */
+    dm_mc02_bmi088_signal_set_odr_period(&signal, 1250000);
+    unsigned accepted = 0;
+    for (unsigned i = 0; i < 1000; i++) {
+        accepted += dm_mc02_bmi088_signal_accept_sample(&signal, i * 1000000u);
+    }
+    CHECK(accepted == 800);
+    CHECK(dm_mc02_bmi088_signal_accept_sample(&signal, 5000100000ULL));
+    CHECK(!dm_mc02_bmi088_signal_accept_sample(&signal, 5001249999ULL));
+    CHECK(dm_mc02_bmi088_signal_accept_sample(&signal, 5001250000ULL));
 }
 
 static void test_bias_noise_seed(void)

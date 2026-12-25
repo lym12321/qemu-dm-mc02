@@ -4,6 +4,16 @@
 #define GPIOC_BSRR (*(volatile uint32_t *)0x58020818u)
 #define SPI_CR1    (*(volatile uint32_t *)0x40003800u)
 #define SPI_CR2    (*(volatile uint32_t *)0x40003804u)
+#define SPI_IER    (*(volatile uint32_t *)0x40003810u)
+#define NVIC_ISPR1 (*(volatile uint32_t *)0xe000e204u)
+#define DEMCR      (*(volatile uint32_t *)0xe000edfcu)
+#define DWT_CTRL   (*(volatile uint32_t *)0xe0001000u)
+#define CYCCNT     (*(volatile uint32_t *)0xe0001004u)
+#define EXTI_RTSR1 (*(volatile uint32_t *)0x58000000u)
+#define EXTI_IMR1  (*(volatile uint32_t *)0x58000080u)
+#define EXTI_PR1   (*(volatile uint32_t *)0x58000088u)
+#define EXTICR3    (*(volatile uint32_t *)0x58000410u)
+#define EXTICR4    (*(volatile uint32_t *)0x58000414u)
 #define SPI_SR     (*(volatile uint32_t *)0x40003814u)
 #define SPI_IFCR   (*(volatile uint32_t *)0x40003818u)
 #define SPI_TXDR   (*(volatile uint32_t *)0x40003820u)
@@ -101,6 +111,42 @@ void Reset_Handler(void)
     /* Default 25 C encodes to raw 16: TEMP_M=2, TEMP_L=0. */
     result[8] = bmi_read(1, 0x22, 1);
     result[9] = bmi_read(1, 0x23, 1);
+
+    /* Keep IRQs masked in NVIC to observe the two pending sources. */
+    EXTICR3 = 4u << 8;
+    EXTICR4 = 4;
+    EXTI_RTSR1 = (1u << 10) | (1u << 12);
+    EXTI_IMR1 = EXTI_RTSR1;
+    bmi_write(1, 0x40, 0xab);
+    bmi_write(1, 0x7c, 0);
+    bmi_write(1, 0x7d, 4);
+    bmi_write(1, 0x53, 0x0a);
+    bmi_write(1, 0x58, 4);
+    bmi_write(8, 0x10, 2);
+    bmi_write(8, 0x16, 1);
+    bmi_write(8, 0x18, 1);
+    bmi_write(8, 0x15, 0x80);
+    EXTI_PR1 = EXTI_RTSR1;
+    DEMCR |= 1u << 24;
+    CYCCNT = 0;
+    DWT_CTRL |= 1;
+    for (unsigned i = 0; i < 200000 && CYCCNT < 128000; ++i) {
+        if ((EXTI_PR1 & EXTI_RTSR1) == EXTI_RTSR1) {
+            break;
+        }
+    }
+    result[10] = EXTI_PR1;
+    result[11] = CYCCNT;
+
+    /* Enable EOTIE after the last byte as HAL does in the RX DMA callback. */
+    SPI_CR2 = 1;
+    SPI_CR1 = SPI_CR1_SPE | SPI_CR1_CSTART;
+    SPI_TXDR = 0;
+    SPI_IER = SPI_SR_EOT;
+    result[12] = NVIC_ISPR1;
+    SPI_IFCR = SPI_IFCR_EOTC;
+    result[13] = SPI_SR;
+    result[14] = 1;
     for (;;) {
         __asm__ volatile ("wfi");
     }

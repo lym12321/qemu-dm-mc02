@@ -39,6 +39,12 @@ fn enabled() -> bool {
 fn stationary_imu() -> ImuMode {
     ImuMode::Stationary
 }
+fn default_bmi_spi() -> u8 {
+    2
+}
+fn default_imu_up() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
 fn hold_ms() -> u64 {
     1000
 }
@@ -66,6 +72,12 @@ pub struct LabProject {
     #[serde(default = "stationary_imu")]
     pub imu: ImuMode,
     #[serde(default)]
+    pub board_profile: crate::board_launch::BoardProfile,
+    #[serde(default = "default_bmi_spi")]
+    pub bmi_spi: u8,
+    #[serde(default = "default_imu_up")]
+    pub imu_up: [f64; 3],
+    #[serde(default)]
     pub startup: StartupMode,
     #[serde(default = "hold_ms")]
     pub user_hold_ms: u64,
@@ -90,6 +102,9 @@ impl Default for LabProject {
             cans: all_cans(),
             adc: true,
             imu: ImuMode::Stationary,
+            board_profile: crate::board_launch::BoardProfile::DmMc02,
+            bmi_spi: default_bmi_spi(),
+            imu_up: default_imu_up(),
             startup: StartupMode::Run,
             user_hold_ms: hold_ms(),
             startup_timeout_secs: startup_secs(),
@@ -302,6 +317,10 @@ impl LabProject {
         {
             return Err(refused("Wait GDB requires an enabled GDB port in 1..65535"));
         }
+        self.board_profile.validate_imu(self.bmi_spi, self.imu, self.imu_up).map_err(refused)?;
+        if self.startup == StartupMode::User && self.board_profile == boards::launch::BoardProfile::Minimal {
+            return Err(refused("STM32H723-MINIMAL has no USER key"));
+        }
         if self
             .usbip
             .is_some_and(|address| !address.ip().is_loopback() || address.port() == 0)
@@ -311,8 +330,8 @@ impl LabProject {
             ));
         }
         for (ports, allowed) in [
-            (&self.uarts, boards::launch::UARTS),
-            (&self.cans, boards::launch::CANS),
+            (&self.uarts, self.board_profile.uarts()),
+            (&self.cans, self.board_profile.cans()),
         ] {
             let mut seen = BTreeSet::new();
             if ports
@@ -340,6 +359,9 @@ impl LabProject {
                 }
                 BoardCommand::Input(LabInput::Can { endpoint, .. }) => self.cans.contains(endpoint),
                 BoardCommand::Input(LabInput::Adc { .. }) => self.adc,
+                BoardCommand::Input(LabInput::Key(_)) => {
+                    self.board_profile != boards::launch::BoardProfile::Minimal
+                }
                 _ => true,
             };
             if !enabled {
@@ -375,6 +397,9 @@ impl LabProject {
             cans: self.cans.clone(),
             adc: self.adc,
             imu: self.imu,
+            board_profile: self.board_profile,
+            bmi_spi: self.bmi_spi,
+            imu_up: self.imu_up,
             usbip: self.usbip,
             gdb_port: self.gdb_port,
             timeout: duration(self.timeout_secs)?,

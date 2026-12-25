@@ -27,6 +27,12 @@ pub trait Machine<I: Clone + 'static, E: Clone + 'static> {
 }
 
 pub trait Stepper<I: Clone + 'static, E: Clone + 'static> {
+    /// Check the exact interval before any machine request. Do not advance time
+    /// or emit outputs. Discard prepared work on reset or close if a peer fails.
+    fn preflight_step(&mut self, _step: &StepContext, _context: &Context<I, E>) -> Result<()> {
+        Ok(())
+    }
+
     fn step(&mut self, step: &StepContext, context: &Context<I, E>) -> Result<StepResult<E>>;
 }
 
@@ -1501,13 +1507,15 @@ impl<O: 'static, I: Clone + 'static, E: Clone + 'static> Simulation<O, I, E> {
         let mut results = BTreeMap::new();
         for phase in [
             "machine preflight",
+            "component preflight",
             "machine request",
             "machine completion",
             "component step",
         ] {
             self.phase(phase);
+            let component_phase = matches!(phase, "component preflight" | "component step");
             for owned in &mut self.owned {
-                let capability = if phase == "component step" {
+                let capability = if component_phase {
                     Capability::Step
                 } else {
                     Capability::Machine
@@ -1516,14 +1524,17 @@ impl<O: 'static, I: Clone + 'static, E: Clone + 'static> Simulation<O, I, E> {
                     continue;
                 }
                 control.check_deadline()?;
-                let result = if phase == "component step" {
-                    Some(
-                        owned
-                            .component
-                            .stepper()
-                            .ok_or_else(|| state_error("missing step interface"))?
-                            .step(&step, &owned.context)?,
-                    )
+                let result = if component_phase {
+                    let stepper = owned
+                        .component
+                        .stepper()
+                        .ok_or_else(|| state_error("missing step interface"))?;
+                    if phase == "component preflight" {
+                        stepper.preflight_step(&step, &owned.context)?;
+                        None
+                    } else {
+                        Some(stepper.step(&step, &owned.context)?)
+                    }
                 } else {
                     let machine = owned
                         .component

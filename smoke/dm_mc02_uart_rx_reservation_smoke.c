@@ -49,7 +49,7 @@ void Reset_Handler(void)
 
     /* Keep BRR at reset value: this selects the UART's immediate RX delivery
      * path and leaves the reservation test independent of frame scheduling. */
-    USART1_CR1 = USART_CR1_RE | USART_CR1_TE;
+    USART1_CR1 = (1u << 0) | USART_CR1_RE | USART_CR1_TE;
     DMAMUX1_C0CR = DMAMUX_USART1_RX;
     DMA1_S0NDTR = 1;
     DMA1_S0PAR = 0x40011024u; /* RDR */

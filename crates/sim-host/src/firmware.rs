@@ -1,13 +1,13 @@
 use clap::{Args, ValueEnum};
 use sim_host::launch::{
-    check_machine, path_option, readable_file, resolve_qemu, socket_path, LaunchError,
+    LaunchError, check_machine, path_option, readable_file, resolve_qemu, socket_path,
 };
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sim_host::board_launch::SERIAL_SLOTS;
+use sim_host::board_launch::{BoardProfile, ImuInput, SERIAL_SLOTS, machine_arguments_with, parse_vector};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Uart {
@@ -43,8 +43,8 @@ pub struct Options {
     #[arg(long, value_name = "PATH")]
     qemu: Option<PathBuf>,
     /// Terminal UART; UART5 is RX only.
-    #[arg(long, value_enum, default_value = "uart1")]
-    uart: Uart,
+    #[arg(long, value_enum)]
+    uart: Option<Uart>,
     /// Pause at reset and enable native GDB.
     #[arg(long)]
     debug: bool,
@@ -60,26 +60,39 @@ pub struct Options {
     /// Co-sim Unix socket for a separately launched worker.
     #[arg(long, value_name = "PATH")]
     cosim: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    board_profile: Option<BoardProfile>,
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=2))]
+    bmi_spi: Option<u8>,
+    #[arg(long, conflicts_with = "imu_up")]
+    imu_stationary: bool,
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_vector)]
+    imu_up: Option<[f64; 3]>,
 }
 
 fn command_arguments(
+    uart: Uart,
+    imu: ImuInput,
     options: &Options,
     elf: &Path,
     qmp: Option<&Path>,
     cosim: Option<&Path>,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["-machine", &options.machine, "-kernel"]
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    args.push(elf.as_os_str().to_owned());
+    let mut args = machine_arguments_with(
+        elf,
+        options.machine.clone(),
+        options.board_profile,
+        [false; 3],
+        imu,
+        options.imu_up.unwrap_or([0.0, 0.0, 1.0]),
+    );
     args.extend(
         [
             "-nodefaults",
             "-display",
             "none",
             "-monitor",
-            if options.uart == Uart::None {
+            if uart == Uart::None {
                 "stdio"
             } else {
                 "none"
@@ -89,7 +102,7 @@ fn command_arguments(
         .map(Into::into),
     );
     for &slot in SERIAL_SLOTS {
-        if slot == options.uart.name() {
+        if slot == uart.name() {
             args.extend(["-serial", "mon:stdio"].into_iter().map(Into::into));
         } else if slot == "cosim" && cosim.is_some() {
             args.push("-chardev".into());
@@ -117,13 +130,43 @@ fn command_arguments(
     args
 }
 
-pub fn run(options: Options) -> Result<i32, LaunchError> {
+pub fn run(mut options: Options) -> Result<i32, LaunchError> {
     let elf = readable_file(&options.elf, "firmware ELF")?;
     if options.machine != "dm-mc02" && !options.machine.starts_with("dm-mc02,") {
         return Err(LaunchError::admission(
             "firmware requires --machine dm-mc02, optionally followed by machine properties",
         ));
     }
+    let mut machine = String::from("dm-mc02");
+    let mut profile = None;
+    for property in options.machine.split(',').skip(1) {
+        if let Some(name) = property.strip_prefix("board-profile=") {
+            profile = Some(BoardProfile::from_str(name, false).map_err(LaunchError::admission)?);
+        } else {
+            machine.push(',');
+            machine.push_str(property);
+        }
+    }
+    options.machine = machine;
+    options.board_profile = options.board_profile.or(profile);
+    let board = options.board_profile.unwrap_or_default();
+    let uart = options.uart.unwrap_or(if board == BoardProfile::Minimal {
+        Uart::None
+    } else {
+        Uart::Uart1
+    });
+    if uart != Uart::None && !board.uarts().contains(&uart.name()) {
+        return Err(LaunchError::admission("UART unavailable on selected board"));
+    }
+    let imu = if options.imu_up.is_some() {
+        ImuInput::Up
+    } else if options.imu_stationary {
+        ImuInput::Stationary
+    } else {
+        ImuInput::Off
+    };
+    board.validate_imu(options.bmi_spi.unwrap_or(2), imu, options.imu_up.unwrap_or([0.0, 0.0, 1.0]))
+        .map_err(LaunchError::admission)?;
     let qmp = socket_path(options.qmp.as_deref())?;
     let cosim = socket_path(options.cosim.as_deref())?;
     if qmp.is_some() && qmp == cosim {
@@ -133,17 +176,17 @@ pub fn run(options: Options) -> Result<i32, LaunchError> {
     }
     let qemu = resolve_qemu(options.qemu.clone())?;
     check_machine(&qemu)?;
-    let args = command_arguments(&options, &elf, qmp.as_deref(), cosim.as_deref());
+    let args = command_arguments(uart, imu, &options, &elf, qmp.as_deref(), cosim.as_deref());
     eprintln!(
         "QEMU: {}\nELF: {}\nMachine: {}\nUART: {}",
         qemu.display(),
         elf.display(),
-        options.machine,
-        options.uart.name()
+        args[1].to_string_lossy(),
+        uart.name()
     );
     eprintln!(
         "{}",
-        if options.uart == Uart::None {
+        if uart == Uart::None {
             "QEMU monitor: type quit to exit."
         } else {
             "Ctrl-a c: switch UART/monitor; Ctrl-a x: quit; Ctrl-a h: help."
