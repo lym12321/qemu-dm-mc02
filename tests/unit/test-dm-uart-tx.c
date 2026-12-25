@@ -301,7 +301,7 @@ static void test_power_cycle(Fixture *f, const void *data)
     dm_mc02_uart_set_rs485(&f->uart, true, true);
     dm_mc02_uart_set_de_mode(&f->uart, DM_MC02_UART_DE_MANUAL_GPIO);
     dm_mc02_uart_set_de(&f->uart, true);
-    write_reg(f, CR1, (1u << 2) | (1u << 3) | (1u << 6));
+    write_reg(f, CR1, (1u << 0) | (1u << 2) | (1u << 3) | (1u << 6));
     put_bytes(f, &old_byte, 1);
     qemu_chr_be_write(CHARDEV(f->capture), &old_byte, 1);
     g_assert_cmpuint(f->uart.tx_fifo_len, ==, 1);
@@ -325,7 +325,7 @@ static void test_power_cycle(Fixture *f, const void *data)
     dm_mc02_uart_set_powered(&f->uart, false);
     g_assert_cmpuint(f->capture->accept_calls, ==, accept_calls + 1);
     write_reg(f, BRR, 32);
-    write_reg(f, CR1, (1u << 2) | (1u << 3) | (1u << 6));
+    write_reg(f, CR1, (1u << 0) | (1u << 2) | (1u << 3) | (1u << 6));
     dm_mc02_uart_set_de(&f->uart, true);
     accept_calls = f->capture->accept_calls;
 
